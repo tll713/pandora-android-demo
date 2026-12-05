@@ -18,6 +18,8 @@ public interface UserRepository extends JpaRepository<User, String> {
     boolean existsByRole(User.Role role);
     boolean existsByPhone(String phone);
     boolean existsByPhoneAndIdNot(String phone, String id);
+    boolean existsByIdNumber(String idNumber);
+    boolean existsByIdNumberAndIdNot(String idNumber, String id);
     List<User> findByPhone(String phone);
     List<User> findByName(String name);
 }

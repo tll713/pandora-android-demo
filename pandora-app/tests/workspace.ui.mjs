@@ -42,6 +42,16 @@ await page.route('**/api/**',async route => {
   return respond({error:`Unexpected API ${url.pathname}`},404);
 });
 const go = route => page.locator(`.nav [data-route="${route}"]`).click();
+async function dragTodo(date) {
+  const source = page.locator('[data-todo-drag="todo1"]').first(), target = page.locator(`[data-todo-drop="${date}"]`).first();
+  const transfer = await page.evaluateHandle(() => new DataTransfer());
+  await source.dispatchEvent('dragstart',{dataTransfer:transfer});
+  await page.evaluate(() => Promise.resolve());
+  await target.dispatchEvent('dragover',{dataTransfer:transfer});
+  await target.dispatchEvent('drop',{dataTransfer:transfer});
+  await source.dispatchEvent('dragend',{dataTransfer:transfer});
+  await transfer.dispose();
+}
 const close = () => page.locator('[data-close]').click();
 const openMessages = async () => { await go('dashboard'); await page.locator('[data-action="messages-open"]').click(); };
 try {
@@ -58,23 +68,26 @@ try {
   assert.equal(await page.locator('.todo-month-cell').count(),7);
   await page.locator('[data-action=todo-calendar]').click();
   assert.equal(await page.locator('.todo-month-cell').count(),35);
-  await page.locator('[data-todo-drag="todo1"]').first().dragTo(page.locator('[data-todo-drop="2026-11-12"]').first());
+  await dragTodo('2026-11-12');
   await page.waitForFunction(() => document.querySelector('[data-todo-drop="2026-11-12"] [data-todo-drag="todo1"]'));
   assert.deepEqual(moves,['2026-11-12']); assert.equal(db.todos[0].done,true);
   await page.reload(); await page.locator('[data-action=todo-calendar]').click(); await page.locator('[data-todo-drop="2026-11-12"] [data-todo-drag="todo1"]').waitFor();
   const source = page.locator('[data-todo-drop="2026-11-12"] [data-todo-drag="todo1"]');
   await source.scrollIntoViewIfNeeded();
-  const start = await source.boundingBox(), target = await page.locator('[data-todo-drop="2026-11-13"]').first().boundingBox();
+  const start = await source.boundingBox();
   const cdp = await context.newCDPSession(page);
   await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:start.x+start.width/2,y:start.y+start.height/2}]});
   await page.clock.runFor(400);
+  await page.locator('body.todo-touch-drag').waitFor();
+  await page.locator('[data-todo-drop="2026-11-13"]').scrollIntoViewIfNeeded();
   const liveTarget = await page.locator('[data-todo-drop="2026-11-13"]').boundingBox();
   await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:liveTarget.x+liveTarget.width/2,y:liveTarget.y+20}]});
+  await page.locator('[data-todo-drop="2026-11-13"].is-drop-target').waitFor();
   await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
   await page.waitForFunction(() => document.querySelector('[data-todo-drop="2026-11-13"] [data-todo-drag="todo1"]'));
   assert.equal(moves.at(-1),'2026-11-13');
   failMove=true;
-  await page.locator('[data-todo-drag="todo1"]').first().dragTo(page.locator('[data-todo-drop="2026-11-14"]').first());
+  await dragTodo('2026-11-14');
   await page.getByText('移动失败',{exact:true}).waitFor();
   assert.equal(db.todos[0].date,'2026-11-13'); failMove=false;
   await page.clock.runFor(700);
@@ -236,4 +249,7 @@ try {
   assert.equal(await page.locator('#modal').evaluate(el => el.open),false);
   assert.deepEqual(errors,[]);
   console.log(JSON.stringify({passed:true,checks:['four navigation tabs and home message button','message dialog, return, Escape and Android back','completed board tasks hidden','todo month drag and persisted rescheduling','three calendar tasks with +N expansion','task tags and colored picker','message review, unread counts and empty state','personal logs and directory comments','history failure and retry','structured reports','employee visibility','responsive layout at 390/768/1280'],moves},null,2));
+} catch (error) {
+  console.error('Workspace UI diagnostics:', JSON.stringify({moves,errors,todo:db.todos[0]}));
+  throw error;
 } finally { await browser.close(); }

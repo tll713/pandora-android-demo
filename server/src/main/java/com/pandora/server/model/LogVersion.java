@@ -23,6 +23,9 @@ public class LogVersion {
     @Column(name = "task_id")
     private String taskId;
 
+    @Column(name = "tag_id", length = 40)
+    private String tagId;
+
     @Column(nullable = false)
     private LocalDateTime at;
 
@@ -39,6 +42,8 @@ public class LogVersion {
     public void setContent(String content) { this.content = content; }
     public String getTaskId() { return taskId; }
     public void setTaskId(String taskId) { this.taskId = taskId; }
+    public String getTagId() { return tagId; }
+    public void setTagId(String tagId) { this.tagId = tagId; }
     public LocalDateTime getAt() { return at; }
     public void setAt(LocalDateTime at) { this.at = at; }
     public String getActorId() { return actorId; }

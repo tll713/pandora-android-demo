@@ -14,7 +14,7 @@ $stateFile = Join-Path $runDirectory 'processes.json'
 $localConfig = Join-Path $projectRoot '.env'
 if (Test-Path -LiteralPath $localConfig) {
     foreach ($line in (Get-Content -LiteralPath $localConfig -Encoding UTF8)) {
-        if ($line -match '^\s*(SPRING_PROFILES_ACTIVE|PANDORA_DB_URL|PANDORA_DB_USERNAME|PANDORA_DB_PASSWORD|PANDORA_JWT_SECRET|PANDORA_DEMO_DATA_ENABLED|PANDORA_REQUIRE_HTTPS|PANDORA_BIND_ADDRESS|PANDORA_BOOTSTRAP_ENABLED|PANDORA_BOOTSTRAP_ADMIN_PHONE|PANDORA_BOOTSTRAP_ADMIN_PASSWORD)=(.*)$') {
+        if ($line -match '^\s*(SPRING_PROFILES_ACTIVE|PANDORA_DB_URL|PANDORA_DB_USERNAME|PANDORA_DB_PASSWORD|PANDORA_JWT_SECRET|PANDORA_DEMO_DATA_ENABLED|PANDORA_REQUIRE_HTTPS|PANDORA_BIND_ADDRESS|PANDORA_CRM_ANDROID_SIGNERS|PANDORA_BOOTSTRAP_ENABLED|PANDORA_BOOTSTRAP_ADMIN_PHONE|PANDORA_BOOTSTRAP_ADMIN_PASSWORD)=(.*)$') {
             if (-not [Environment]::GetEnvironmentVariable($Matches[1], 'Process')) {
                 [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2].Trim(), 'Process')
             }
@@ -205,6 +205,15 @@ try {
 
     # Worker processes keep Maven/Java and Node in separate, stoppable process trees.
     if ($Service -eq 'Backend') {
+        if ($env:SPRING_PROFILES_ACTIVE -eq 'demo' -and -not $env:PANDORA_CRM_ANDROID_SIGNERS) {
+            $apkMetadata = Join-Path $projectRoot 'pandora-app/deliverables/apk-build.json'
+            if (Test-Path -LiteralPath $apkMetadata) {
+                $demoApk = Get-Content -LiteralPath $apkMetadata -Raw | ConvertFrom-Json
+                if ($demoApk.buildKind -eq 'demo' -and $demoApk.signerSha256 -match '^[0-9a-f]{64}$') {
+                    $env:PANDORA_CRM_ANDROID_SIGNERS = $demoApk.signerSha256
+                }
+            }
+        }
         $null = Find-Java
         $maven = Find-Maven
         Set-Location -LiteralPath (Join-Path $projectRoot 'server')

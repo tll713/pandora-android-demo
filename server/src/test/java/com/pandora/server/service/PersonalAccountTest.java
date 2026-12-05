@@ -113,7 +113,7 @@ class PersonalAccountTest {
                 case ADMIN, FOUNDER -> all;
                 case DEPT_MANAGER -> all.subList(0,3);
                 case TEAM_LEAD -> all.subList(0,2);
-                case EMPLOYEE -> all.subList(0,1);
+                case EMPLOYEE, SHAREHOLDER -> all.subList(0,1);
             };
             assertEquals(expected,service.getVisibleLogs(user));
             assertEquals(expected,service.getRecentLogs(user,30));

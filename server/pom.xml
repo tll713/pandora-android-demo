@@ -18,6 +18,16 @@
 	</properties>
 	<dependencies>
 		<dependency>
+			<groupId>org.apache.poi</groupId>
+			<artifactId>poi-ooxml</artifactId>
+			<version>5.4.1</version>
+		</dependency>
+		<dependency>
+			<groupId>org.bouncycastle</groupId>
+			<artifactId>bcprov-jdk18on</artifactId>
+			<version>1.83</version>
+		</dependency>
+		<dependency>
 			<groupId>cn.6tail</groupId>
 			<artifactId>lunar</artifactId>
 			<version>1.7.8</version>
@@ -82,7 +92,7 @@
 			<resource>
 				<directory>../web-admin</directory>
 				<targetPath>static</targetPath>
-				<includes><include>index.html</include><include>app.js</include><include>style.css</include></includes>
+				<includes><include>index.html</include><include>app.js</include><include>crm.js</include><include>style.css</include></includes>
 			</resource>
 		</resources>
 		<plugins>

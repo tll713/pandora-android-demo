@@ -1,13 +1,14 @@
 {
-  "apk": "pandora-demo-0.5.24.apk",
-  "version": "0.5.24",
-  "versionCode": 58,
-  "sha256": "31b32e507350b6c4f047faa0606f97dbf2a0e6b8de0526b876cb5b67ecab2b80",
-  "bytes": 95173,
+  "apk": "pandora-demo-0.5.32.apk",
+  "version": "0.5.32",
+  "versionCode": 66,
+  "sha256": "656d3a7878b84cd8d5e13c5440e66dac7c622d5f7bb56a06333ff9f4c73e7113",
+  "bytes": 119816,
   "minimumAndroid": "8.0 (API 26)",
   "targetSdk": 35,
   "embeddedAssetsMatchSource": true,
-  "apiBase": "http://10.117.145.160:8080/api",
+  "apiBase": "http://10.52.176.160:8080/api",
   "allowsHttp": true,
-  "buildKind": "demo"
+  "buildKind": "demo",
+  "signerSha256": "6520cc6e961fe34caaf4a0d2cc4b4736ce2a000db4768a3e1aa14faddbd2499e"
 }

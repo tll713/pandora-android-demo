@@ -59,7 +59,7 @@ async function scenario(operation, workspaceFirst, failMove = false) {
     await page.locator('[data-form=todo-move] button[type=submit]').click();
   }
   async function refresh() {
-    const response = page.waitForResponse(res => res.url().endsWith('/workspace'));
+    const response = page.waitForResponse(res => new URL(res.url()).pathname.endsWith('/workspace'));
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     return async () => { await response; await settle(); };
   }

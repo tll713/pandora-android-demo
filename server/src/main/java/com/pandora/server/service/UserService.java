@@ -4,6 +4,8 @@ import com.pandora.server.model.User;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
 import com.pandora.server.repository.UserRepository;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -30,11 +32,19 @@ public class UserService {
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
     private final EntityManager entityManager;
+    private final JdbcClient jdbcClient;
 
     public UserService(UserRepository userRepository, PasswordEncoder passwordEncoder, EntityManager entityManager) {
+        this(userRepository, passwordEncoder, entityManager, null);
+    }
+
+    @Autowired
+    public UserService(UserRepository userRepository, PasswordEncoder passwordEncoder, EntityManager entityManager,
+                       JdbcClient jdbcClient) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.entityManager = entityManager;
+        this.jdbcClient = jdbcClient;
     }
 
     public List<User> getAllUsers() {
@@ -61,11 +71,13 @@ public class UserService {
     public CreatedAccount createUser(User admin, String name, String phone, String gender,
                                     String idNumber, String department, String role) {
         if (admin.getRole() != User.Role.ADMIN) throw new IllegalArgumentException("只有管理员可以创建账号");
-        name = validateName(name);
+        name = validateNewAccountName(name);
         phone = normalizePhone(phone);
         if (userRepository.existsByPhone(phone)) throw new IllegalArgumentException("手机号已被使用");
         gender = validateGender(gender);
         idNumber = validateIdNumber(idNumber);
+        if (idNumber != null && userRepository.existsByIdNumber(idNumber))
+            throw new IllegalArgumentException("身份证号已被使用，一个身份证号只能创建一个账号");
         if (department == null || department.trim().isEmpty()) throw new IllegalArgumentException("请填写部门");
         if (department.trim().length() > 40) throw new IllegalArgumentException("部门不能超过 40 个字");
         User.Role r;
@@ -99,6 +111,19 @@ public class UserService {
     @Transactional
     public User updateUser(User actor, String id, String name, String phone, String gender,
                            String idNumber, String department, String role, boolean enabled) {
+        return updateUser(actor, id, name, phone, gender, idNumber, department, role, enabled, null);
+    }
+
+    @Transactional
+    public User updateUser(User actor, String id, String name, String phone, String gender,
+                           String idNumber, String department, String role, boolean enabled, String reviewerId) {
+        return updateUser(actor, id, name, phone, gender, idNumber, department, role, enabled, reviewerId, false);
+    }
+
+    @Transactional
+    public User updateUser(User actor, String id, String name, String phone, String gender,
+                           String idNumber, String department, String role, boolean enabled, String reviewerId,
+                           boolean forceDisable) {
         User target = lockCurrentUser(id);
         requireAccountAdmin(actor, target);
         name = validateName(name);
@@ -106,6 +131,8 @@ public class UserService {
         if (userRepository.existsByPhoneAndIdNot(phone, id)) throw new IllegalArgumentException("手机号已被使用");
         gender = validateGender(gender);
         idNumber = validateIdNumber(idNumber);
+        if (idNumber != null && userRepository.existsByIdNumberAndIdNot(idNumber, id))
+            throw new IllegalArgumentException("身份证号已被使用，一个身份证号只能创建一个账号");
         if (department == null || department.isBlank() || department.trim().length() > 40)
             throw new IllegalArgumentException("部门需为 1～40 个字");
         User.Role newRole;
@@ -113,16 +140,61 @@ public class UserService {
         catch (Exception e) { throw new IllegalArgumentException("请选择有效角色"); }
         if (newRole == User.Role.ADMIN || newRole == User.Role.FOUNDER)
             throw new IllegalArgumentException("不能通过此操作授予管理员或创始人身份");
+        if (target.isEnabled() && !enabled && !forceDisable && jdbcClient != null) {
+            long ownedCustomers = countOwnedCrmCustomers(id);
+            if (ownedCustomers > 0) {
+                throw new IllegalArgumentException("该成员名下仍有 " + ownedCustomers + " 位 CRM 客户，停用前请先在 App 改派客户归属或确认强制停用");
+            }
+        }
+        String trimmedDept = department.trim();
+        boolean orgChanged = !trimmedDept.equals(target.getDepartment()) || newRole != target.getRole();
         target.setName(name);
         target.setPhone(phone);
         target.setGender(gender);
         target.setIdNumber(idNumber);
-        target.setDepartment(department.trim());
+        target.setDepartment(trimmedDept);
         target.setRole(newRole);
         target.setEnabled(enabled);
+        if (reviewerId != null) {
+            if (reviewerId.isBlank()) {
+                target.setDirectReviewerId(null);
+            } else {
+                User reviewer = userRepository.findById(reviewerId).orElse(null);
+                if (!eligibleDirectReviewer(target, reviewer))
+                    throw new IllegalArgumentException("请选择符合部门和岗位要求的直属审核人");
+                target.setDirectReviewerId(reviewerId);
+            }
+        } else if (orgChanged && target.getDirectReviewerId() != null && !target.getDirectReviewerId().isBlank()) {
+            User existingReviewer = userRepository.findById(target.getDirectReviewerId()).orElse(null);
+            if (!eligibleDirectReviewer(target, existingReviewer)) {
+                target.setDirectReviewerId(null);
+            }
+        }
         target.setAvatar(name.substring(name.length() - 1));
         target.setAuthVersion(target.getAuthVersion() + 1);
         return userRepository.save(target);
+    }
+
+    private long countOwnedCrmCustomers(String userId) {
+        try {
+            Long count = jdbcClient.sql("SELECT COUNT(*) FROM crm_customer_owners WHERE user_id = ?")
+                    .param(userId).query(Long.class).single();
+            return count == null ? 0 : count;
+        } catch (RuntimeException ignored) {
+            return 0;
+        }
+    }
+
+    // Each explicit edge moves strictly up the role hierarchy, so it cannot form a cycle.
+    static boolean eligibleDirectReviewer(User member, User reviewer) {
+        if (reviewer == null || !reviewer.isOrganizationMember() || reviewer.getId().equals(member.getId())) return false;
+        return switch (member.getRole()) {
+            case EMPLOYEE -> member.getDepartment().equals(reviewer.getDepartment())
+                    && (reviewer.getRole() == User.Role.TEAM_LEAD || reviewer.getRole() == User.Role.DEPT_MANAGER);
+            case TEAM_LEAD -> member.getDepartment().equals(reviewer.getDepartment()) && reviewer.getRole() == User.Role.DEPT_MANAGER;
+            case DEPT_MANAGER -> reviewer.isGlobal();
+            default -> false;
+        };
     }
 
     @Transactional
@@ -185,6 +257,13 @@ public class UserService {
         if (name == null || name.trim().isEmpty() || name.trim().length() > 30)
             throw new IllegalArgumentException("姓名需为 1～30 个字");
         return name.trim();
+    }
+
+    private String validateNewAccountName(String name) {
+        String value = validateName(name);
+        if (!value.matches("^[\\p{L}\\p{M}]+(?:[ \\u00B7\\u2027.'’\\-][\\p{L}\\p{M}]+)*$"))
+            throw new IllegalArgumentException("姓名只能包含中文、英文字母、空格和姓名间隔点，不能包含表情或特殊符号");
+        return value;
     }
 
     private String normalizePhone(String phone) {

@@ -14,7 +14,10 @@ const colleague = {id:'lin',name:'林予安',role:'EMPLOYEE',department:'产品�
 const longText = Array.from({length:35},(_,i) => `${i+1}. 完成客户需求核对、跨部门交付沟通及验收记录，明确下一步负责人和交付时间。`).join('\n');
 const adjacent = offset => { const date = new Date(`${today}T12:00:00`); date.setDate(date.getDate()+offset); return date.toLocaleDateString('en-CA'); };
 const tasks = Array.from({length:14},(_,i) => ({id:`task${i}`,title:`交付任务 ${i+1}`,detail:longText,owners:['admin'],creator:'admin',startAt:`${i<8?adjacent(-1):today}T09:00`,dueAt:`${i<8?adjacent(1):today}T18:00`,priority:'medium',status:i===13?'done':'doing',createdAt:`${today}T09:00`,history:[{actor:'admin',at:`${today}T10:00`,text:longText}]}));
-const db = {members:[member,colleague],tasks,tags:[],todos:Array.from({length:6},(_,i) => ({id:`todo${i}`,date:today,title:`每日事项 ${i+1}：核对交付安排并记录负责人及后续沟通结果`,done:false})),requests:[],pins:{},announcements:[],
+const db = {members:[member,colleague],
+  notifications:[{id:'contract-notice',kind:'contract-expiry',targetId:'contract-fixture',title:'劳动合同到期提醒',
+    summary:'有劳动合同将在 30 天内到期，请在 Web 管理端的员工档案查看。',createdAt:`${today}T09:00`}],
+  tasks,tags:[],todos:Array.from({length:6},(_,i) => ({id:`todo${i}`,date:today,title:`每日事项 ${i+1}：核对交付安排并记录负责人及后续沟通结果`,done:false})),requests:[],pins:{},announcements:[],
   highlights:Array.from({length:10},(_,i) => ({id:`h${i}`,kind:'company',position:i+1,title:`公司事件 ${i+1}`,content:longText,enabled:true})),
   logs:[{id:'log1',author:'lin',date:today,title:'交付与协作日报',content:longText,taskId:'task0',versions:[{title:'初稿',content:longText,at:`${today}T09:00`}]}]};
 await page.route('**/api/**',route => {
@@ -77,6 +80,13 @@ try {
   await page.goto(process.env.PANDORA_URL || 'http://127.0.0.1:5173');
   await page.evaluate(() => localStorage.setItem('pandora.token','mobile-details')); await page.reload();
   await page.locator('.dashboard-page').waitFor();
+  await page.locator('[data-action=messages-open]').tap();
+  await page.locator('[data-message-filter=contract-expiry]').tap();
+  await page.locator('#modal').getByText('劳动合同到期提醒',{exact:true}).waitFor();
+  await page.locator('[data-action=notification][data-id=contract-notice]').tap();
+  assert.match(await page.locator('#modal .request-content').innerText(),/Web 管理端的员工档案/);
+  assert.doesNotMatch(await page.locator('#modal .request-content').innerText(),/该内容已移除/);
+  await close();
   await mkdir('output/playwright',{recursive:true});
   for (const width of [360,390,412]) {
     await page.setViewportSize({width,height:width===360?740:844});
@@ -170,5 +180,5 @@ try {
   await page.locator('.calendar-mode-tabs [data-mode=week]').tap();
   assert.equal(await page.locator('[data-day="2026-12-01"]').count(),1,'week strip keeps dates from the adjacent month');
   assert.deepEqual(errors,[]);
-  console.log(JSON.stringify({passed:true,checks:['Android WebView user agent and touch input','independent event and task scrolling at 360/390/412','all unfinished tasks reachable beyond first ten','event, task and log detail gutters and touch scrolling','linked task and comment alignment','task board arrow and task list gutters','todo +N opens all day items immediately and retains the list after toggling','todo month and day detail gutters','week and day tasks remain reachable with many all-day items','month stays at level three after double tap and pinch','week strip includes dates from the adjacent month','calendar overflow, events, todos, tasks and logs keep title and close button fixed through the middle and bottom of scrolling']},null,2));
+  console.log(JSON.stringify({passed:true,checks:['Android WebView user agent and touch input','contract-expiry message category and detail','independent event and task scrolling at 360/390/412','all unfinished tasks reachable beyond first ten','event, task and log detail gutters and touch scrolling','linked task and comment alignment','task board arrow and task list gutters','todo +N opens all day items immediately and retains the list after toggling','todo month and day detail gutters','week and day tasks remain reachable with many all-day items','month stays at level three after double tap and pinch','week strip includes dates from the adjacent month','calendar overflow, events, todos, tasks and logs keep title and close button fixed through the middle and bottom of scrolling']},null,2));
 } finally { await browser.close(); }

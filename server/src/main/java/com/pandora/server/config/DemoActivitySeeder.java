@@ -143,22 +143,25 @@ public class DemoActivitySeeder {
 
     private void initializeLogs(User user, String[][] topics, LocalDate today) {
         String initializationId = "logs-v2-" + user.getId();
-        if (initializedDays.existsById(initializationId)) return;
-        // Upgrade only flagged seed records. User submissions, versions and comments survive.
-        for (WorkLog log : logs.findByAuthorId(user.getId())) {
-            if (!log.isDemo()) continue;
-            boolean hasWork = log.getVersions() != null && !log.getVersions().isEmpty()
-                    || !comments.findByLogIdOrderByCreatedAtDesc(log.getId()).isEmpty();
-            if (hasWork || shouldSubmit(user.getId(), log.getDate())) {
-                log.setDemo(false);
-                log.setTitle(log.getTitle().replaceFirst("（演示）$", ""));
-                logs.save(log);
-            } else {
-                logs.delete(log);
+        if (!initializedDays.existsById(initializationId)) {
+            // Upgrade only flagged seed records. User submissions, versions and comments survive.
+            for (WorkLog log : logs.findByAuthorId(user.getId())) {
+                if (!log.isDemo()) continue;
+                boolean hasWork = log.getVersions() != null && !log.getVersions().isEmpty()
+                        || !comments.findByLogIdOrderByCreatedAtDesc(log.getId()).isEmpty();
+                if (hasWork || shouldSubmit(user.getId(), log.getDate())) {
+                    log.setDemo(false);
+                    log.setTitle(log.getTitle().replaceFirst("（演示）$", ""));
+                    logs.save(log);
+                } else {
+                    logs.delete(log);
+                }
+                initializedDays.save(new DemoActivityDay(logDayId(user.getId(), log.getDate())));
             }
-            initializedDays.save(new DemoActivityDay(logDayId(user.getId(), log.getDate())));
+            logs.flush();
+            initializedDays.save(new DemoActivityDay(initializationId));
         }
-        logs.flush();
+        // 每次启动及每日定时任务都补齐最近 30 天的日志，长期演示不会出现日志停止更新的情况。
         Set<LocalDate> writtenDays = logs.findByAuthorIdAndDateBetween(user.getId(), today.minusDays(29), today)
                 .stream().map(WorkLog::getDate).collect(Collectors.toCollection(HashSet::new));
         for (int offset = 29; offset >= 0; offset--) {
@@ -177,12 +180,12 @@ public class DemoActivitySeeder {
             log.setAuthorId(user.getId());
             log.setDate(day);
             log.setTitle(day + " " + topic[0]);
-            log.setContent("今日完成\n" + topic[1] + "\n\n协作与待确认\n已同步相关同事，待确认项继续跟进。\n\n下一步计划\n" + topics[(index + 1) % topics.length][1]);
+            log.setContent("【今日完成】\n" + topic[1] + "\n\n【下一步计划】\n" + topics[(index + 1) % topics.length][1]
+                    + "\n\n【问题与协助】\n已同步相关同事，待确认项继续跟进。");
             log.setTaskId("");
             logs.save(log);
             writtenDays.add(day);
         }
-        initializedDays.save(new DemoActivityDay(initializationId));
     }
 
     // Stable per account/date: about two thirds submitted, one third left unsubmitted.

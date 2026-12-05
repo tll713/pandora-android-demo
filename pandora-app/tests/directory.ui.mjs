@@ -20,7 +20,7 @@ let current = members[0], failDirectory = false, failHistory = false, directoryC
 const tasks = Array.from({length:6},(_,i) => ({id:`task${i}`,title:`客户交付 ${i+1}`,detail:'核对交付记录与验收安排',owners:['lin'],creator:'manager',startAt:'2026-11-12T09:00',dueAt:'2026-11-15T18:00',priority:'medium',status:'doing',tagId:'design',createdAt:'2026-11-10T08:00',history:[]}));
 tasks.push({...tasks[0],id:'own-task',title:'本人交付任务',owners:['admin','lin'],creator:'admin'});
 tasks.push({...tasks[0],id:'private-task',title:'市场内部任务',owners:['chen'],creator:'chen'});
-tasks[2].priority='high'; tasks[5].status='done';
+tasks[2].priority='high'; tasks[4].owners=['manager','lin']; tasks[5].status='done';
 const db = {allowedReviewers:[{id:"reviewer",name:"审核人",department:"管理中心",role:"FOUNDER",roleName:"创始人"}],members,tasks,tags:[{id:'design',name:'产品交付',color:'#5c7fa3'}],requests:[],pins:{},announcements:[],highlights:[],allowedAssignees:members,
   todos:[{id:'todo1',date:'2026-11-13',title:'完成需求复核',done:true,color:'#567c73'},{id:'todo2',date:'2026-11-13',title:'准备客户会议',done:false,color:'#5c7fa3'},{id:'yesterday',date:'2026-11-12',title:'昨天的事项',done:true,color:'#b38b4d'}],
   logs:[{id:'my-log',author:'admin',date:'2026-11-13',title:'工作日志',content:'【今日完成】\n已有的工作成果\n\n【下一步计划】\n保留原计划\n\n【问题与协助】\n等待协作',versions:[]},
@@ -301,7 +301,7 @@ try {
   await page.locator('.directory-day-tasks [data-action=task][data-id=own-task]').click();
   assert.equal(await page.locator('[data-form=note]').count(),1);
   await page.locator('[data-form=note] [name=note]').fill('已核对本次交付安排');
-  await page.locator('[data-form=note] button[type=submit]').click(); await page.locator('#modal').waitFor({state:'hidden'});
+  await page.locator('[data-form=note] button[type=submit]').click(); await page.locator('#modal .history-item').filter({hasText:'已核对本次交付安排'}).waitFor(); await page.locator('#modal [data-close]').click(); await page.locator('#modal').waitFor({state:'hidden'});
   assert.equal(tasks.find(t => t.id === 'own-task').history.at(-1).text,'已核对本次交付安排');
   failHistory = true; await page.reload(); await company('directory');
   await page.locator('[data-action=directory-member][data-id=lin]').click();
@@ -313,9 +313,10 @@ try {
   assert.equal(await page.locator('#modal [data-action=edit-log]').count(),0);
   await page.locator('[data-form=log-comment] [name=content]').fill('交付记录已核对，请继续跟进');
   await page.locator('[data-form=log-comment] button[type=submit]').click();
-  await page.locator('#modal').waitFor({state:'hidden'});
-  await page.getByRole('button',{name:'交付日报',exact:true}).click();
-  await page.locator('.comment-item').filter({hasText:'交付记录已核对，请继续跟进'}).waitFor(); await close();
+  await page.locator('.comment-item').filter({hasText:'交付记录已核对，请继续跟进'}).waitFor();
+  assert.equal(await page.locator('#modal').evaluate(el => el.open),true,'发表评论后应停留在日志详情页并原地刷新评论');
+  assert.equal(await page.locator('[data-form=log-comment] [name=content]').inputValue(),'');
+  await close();
   assert.equal(comments.length,1);
   await page.locator('[data-action=directory-back]').click();
   await page.locator('[data-action=directory-member][data-id=admin]').click();
@@ -347,9 +348,15 @@ try {
   for (const role of ['DEPT_MANAGER','TEAM_LEAD']) {
     members[1].role=role; current=members[1];
     await page.reload(); await company('list');
-    assert.equal(await page.locator('.task-table tbody tr').count(),0,'creating or supervising a task does not make it my task');
+    assert.deepEqual(await page.locator('.task-table tbody tr').evaluateAll(rows => rows.map(row => row.dataset.id)),['task4'],'only owned tasks appear in my task list');
     await go('logs'); assert.equal(await page.locator('.log-results .log-card').count(),0);
     await company('directory'); await page.locator('[data-action=directory-member][data-id=lin]').click();
+    for (const taskId of ['task2','task4']) {
+      await page.locator(`.task-table tr[data-id=${taskId}]`).click();
+      assert.equal(await page.locator('#modal [data-action=edit-task]').count(),1,'department edit permission remains unchanged');
+      assert.equal(await page.locator('#modal [data-action=delete-task]').count(),taskId === 'task4' ? 1 : 0,'non-global managers must own a task before deleting it');
+      await close();
+    }
     await page.locator('[data-action=directory-tab][data-id=logs]').click();
     await page.locator('[data-action=log][data-id=lin-log]').click();
     assert.equal(await page.locator('[data-form=log-comment]').count(),1);
@@ -368,6 +375,25 @@ try {
     assert.match(await page.locator('.directory-page').innerText(),/日志不在你的查看范围/);
   }
   members[0].department='管理中心';
+  const lead={id:'lead',name:'验收团队长',department:'产品设计部',role:'TEAM_LEAD'};
+  const peer={id:'lead-peer',name:'同部门团队长',department:'产品设计部',role:'TEAM_LEAD'};
+  members[1].role='DEPT_MANAGER';
+  members.push(lead,peer);
+  tasks.push({...tasks[0],id:'shared-scope',title:'团队长共同任务',owners:['manager','lead'],creator:'manager'});
+  current=lead;
+  await page.reload(); await company('list');
+  assert.deepEqual(await page.locator('.task-table tbody tr').evaluateAll(rows=>rows.map(row=>row.dataset.id)),['shared-scope']);
+  await company('directory');
+  for (const member of ['manager','lead-peer','chen','lin']) {
+    await page.locator('[data-action=directory-member][data-id="'+member+'"]').click();
+    for (const tab of ['tasks','month','logs']) {
+      await page.locator('[data-action=directory-tab][data-id="'+tab+'"]').click();
+      const blocked = /不在你的查看范围/.test(await page.locator('.directory-page').innerText());
+      assert.equal(blocked,member!=='lin',member+' / '+tab);
+    }
+    await page.locator('[data-action=directory-back]').click();
+  }
+  checks.push('团队长可查看本部门普通员工，协作任务不放开同级、上级或跨部门的通讯录工作数据');
   current=members[2]; await page.evaluate(() => localStorage.setItem('pandora.token','employee')); await page.reload();
   await company('list'); assert.equal(await page.locator('.task-table tbody tr').count(),7);
   await go('logs'); assert.equal(await page.locator('.log-results .log-card').count(),1);

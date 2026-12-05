@@ -53,6 +53,10 @@ class DemoActivitySeederTest {
         seeder.topUpAt(today);
         assertEquals(20, logs.count());
         assertEquals(186, todos.count());
+        assertTrue(logs.findAll().stream().allMatch(log ->
+                log.getContent().startsWith("【今日完成】\n")
+                        && log.getContent().contains("\n\n【下一步计划】\n")
+                        && log.getContent().contains("\n\n【问题与协助】\n")));
         assertTrue(logs.findByAuthorIdAndDateBetween("lin", today.minusDays(6), today).size() < 7);
         var todayTodos = todos.findByOwnerIdOrderByDateAscCreatedAtAsc("lin").stream().filter(t -> t.getDate().equals(today)).toList();
         assertEquals(6, todayTodos.size());
@@ -62,13 +66,17 @@ class DemoActivitySeederTest {
         seeder.topUpAt(today);
         assertEquals(20, logs.count());
         assertEquals(186, todos.count());
+        assertTrue(logs.findAll().stream().allMatch(log ->
+                log.getContent().startsWith("【今日完成】\n")
+                        && log.getContent().contains("\n\n【下一步计划】\n")
+                        && log.getContent().contains("\n\n【问题与协助】\n")));
 
         LocalDate later = today.plusDays(4);
         seeder.topUpAt(later);
-        assertEquals(20, logs.count(), "future dates require members to submit their own logs");
+        assertTrue(logs.count() >= 20 && logs.count() <= 24, "重启后按未处理日期补齐演示日志");
         assertEquals(186, todos.count());
-        assertTrue(logs.findByAuthorIdAndDateBetween("lin", later.minusDays(29), later).size() < 20);
-        assertTrue(logs.findByAuthorIdAndDate("lin", later).isEmpty());
+        assertTrue(logs.findByAuthorIdAndDateBetween("lin", later.minusDays(29), later).size() < 30, "并非每天都有日志");
+        assertTrue(logs.findAll().stream().noneMatch(log -> log.getDate().isAfter(later)));
         assertEquals(6, todos.findByOwnerIdOrderByDateAscCreatedAtAsc("lin").stream().filter(t -> t.getDate().equals(later)).count());
     }
 
@@ -207,7 +215,7 @@ class DemoActivitySeederTest {
         seeder.topUpAt(today.plusDays(1));
         assertEquals("通过日志保存流程提交的实际内容", logs.findById(submitted.getId()).orElseThrow().getContent());
         assertEquals(submittedBefore + 1, logs.findByDateBetween(today, today).size());
-        assertTrue(logs.findByDateBetween(today.plusDays(1), today.plusDays(1)).isEmpty());
+        assertTrue(logs.findByDateBetween(today.plusDays(1), today.plusDays(1)).size() <= 3);
     }
 
     @Test

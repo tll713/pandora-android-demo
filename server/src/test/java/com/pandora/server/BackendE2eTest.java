@@ -7,6 +7,7 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.test.context.jdbc.Sql;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
@@ -20,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.*;
     "spring.jpa.hibernate.ddl-auto=create-drop", "spring.sql.init.mode=never", "logging.level.root=WARN"
 })
 @ActiveProfiles("test")
+@Sql("/crm-schema.sql")
 @EnabledIfEnvironmentVariable(named = "PANDORA_E2E", matches = "true")
 class BackendE2eTest {
     @LocalServerPort int port;
@@ -33,10 +35,11 @@ class BackendE2eTest {
         jdbc.execute("ALTER TABLE work_logs ALTER COLUMN created_at SET DEFAULT CURRENT_TIMESTAMP");
         jdbc.execute("ALTER TABLE work_logs ALTER COLUMN updated_at SET DEFAULT CURRENT_TIMESTAMP");
         String password = "Isolated-E2e-Password-123";
-        for (var role : new User.Role[]{User.Role.ADMIN, User.Role.FOUNDER, User.Role.EMPLOYEE}) {
+        for (var role : new User.Role[]{User.Role.ADMIN, User.Role.TEAM_LEAD, User.Role.EMPLOYEE}) {
             User u = new User(); u.setId("e2e-" + role.name()); u.setName(u.getId());
             u.setRole(role); u.setDepartment("测试部门"); u.setGender("其他");
-            u.setPhone("1390000000" + role.ordinal()); u.setIdNumber("11010119900101001X");
+            u.setPhone("1390000000" + role.ordinal());
+            u.setIdNumber("11010119900101001" + role.ordinal());
             u.setPasswordHash(encoder.encode(password)); users.saveAndFlush(u);
         }
         Path server = Path.of(System.getProperty("pandora.project-dir"));

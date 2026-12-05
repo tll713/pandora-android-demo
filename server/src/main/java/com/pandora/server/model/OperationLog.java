@@ -37,6 +37,7 @@ public class OperationLog {
     private String summary = "";
 
     public Long getId() { return id; }
+    public void setId(Long id) { this.id = id; }
     public LocalDateTime getAt() { return at; }
     public void setAt(LocalDateTime value) { at = value; }
     public String getActorId() { return actorId; }

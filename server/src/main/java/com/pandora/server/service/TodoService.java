@@ -2,9 +2,11 @@ package com.pandora.server.service;
 
 import com.pandora.server.model.DailyTodo;
 import com.pandora.server.repository.DailyTodoRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.List;
@@ -15,9 +17,16 @@ import java.util.UUID;
 public class TodoService {
 
     private final DailyTodoRepository todoRepository;
+    private final Clock businessClock;
 
     public TodoService(DailyTodoRepository todoRepository) {
+        this(todoRepository, Clock.system(ZoneId.of("Asia/Shanghai")));
+    }
+
+    @Autowired
+    public TodoService(DailyTodoRepository todoRepository, Clock businessClock) {
         this.todoRepository = todoRepository;
+        this.businessClock = businessClock;
     }
 
     public List<DailyTodo> listOwn(String ownerId) {
@@ -77,7 +86,7 @@ public class TodoService {
         } catch (RuntimeException e) {
             throw new IllegalArgumentException("事项日期格式不正确");
         }
-        if (date.isBefore(LocalDate.now(ZoneId.of("Asia/Shanghai"))))
+        if (date.isBefore(LocalDate.now(businessClock)))
             throw new IllegalArgumentException("只能移到今天及以后的日期");
         if (date.equals(todo.getDate())) return todo;
         todo.setPreviousDate(todo.getDate());

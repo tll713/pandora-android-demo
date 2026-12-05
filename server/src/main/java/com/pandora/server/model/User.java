@@ -13,7 +13,7 @@ public class User {
     private String phone;
     @Column(length = 8)
     private String gender;
-    @Column(name = "id_number", length = 18)
+    @Column(name = "id_number", length = 18, unique = true)
     private String idNumber;
     @Column(nullable = false)
     private String department;
@@ -35,6 +35,12 @@ public class User {
     @Column(name = "auth_version", nullable = false)
     private long authVersion = 0;
 
+    @Column(name = "direct_reviewer_id", length = 30)
+    private String directReviewerId;
+
+    public String getDirectReviewerId() { return directReviewerId; }
+    public void setDirectReviewerId(String id) { directReviewerId = id; }
+
     public boolean isEnabled() { return enabled; }
     public boolean isOrganizationMember() {
         return enabled && department != null && !department.isBlank() && !"待分配".equals(department);
@@ -44,15 +50,19 @@ public class User {
     public void setAuthVersion(long authVersion) { this.authVersion = authVersion; }
 
     public enum Role {
-        ADMIN, FOUNDER, DEPT_MANAGER, TEAM_LEAD, EMPLOYEE
+        ADMIN, FOUNDER, SHAREHOLDER, DEPT_MANAGER, TEAM_LEAD, EMPLOYEE
     }
 
     public boolean isManager() {
-        return role != Role.EMPLOYEE;
+        return role == Role.ADMIN || role == Role.FOUNDER || role == Role.DEPT_MANAGER || role == Role.TEAM_LEAD;
     }
 
     public boolean isGlobal() {
         return role == Role.ADMIN || role == Role.FOUNDER;
+    }
+
+    public boolean isShareholder() {
+        return role == Role.SHAREHOLDER;
     }
 
     /** 资料是否完善（手机号、姓名、性别、身份证号、部门均已填写） */

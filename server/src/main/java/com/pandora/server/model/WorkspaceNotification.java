@@ -8,7 +8,7 @@ import java.time.LocalDateTime;
 public class WorkspaceNotification {
     @Id private String id;
     @Column(name = "recipient_id", nullable = false, length = 30) private String recipientId;
-    @Column(nullable = false, length = 16) private String kind;
+    @Column(nullable = false, length = 32) private String kind;
     @Column(name = "target_id", nullable = false, length = 60) private String targetId;
     @Column(nullable = false, length = 120) private String title;
     @Column(nullable = false, length = 160) private String summary;

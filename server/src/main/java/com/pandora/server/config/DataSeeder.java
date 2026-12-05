@@ -5,6 +5,7 @@ import com.pandora.server.repository.*;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
 
@@ -31,6 +32,7 @@ public class DataSeeder implements ApplicationRunner {
     private final DailyTodoRepository dailyTodoRepository;
     private final OperationLogRepository operationLogRepository;
     private final PasswordEncoder passwordEncoder;
+    private final JdbcClient jdbc;
 
     public DataSeeder(UserRepository userRepository,
                       TaskRepository taskRepository,
@@ -45,7 +47,8 @@ public class DataSeeder implements ApplicationRunner {
                       LogCommentRepository logCommentRepository,
                       DailyTodoRepository dailyTodoRepository,
                       OperationLogRepository operationLogRepository,
-                      PasswordEncoder passwordEncoder) {
+                      PasswordEncoder passwordEncoder,
+                      JdbcClient jdbc) {
         this.userRepository = userRepository;
         this.taskRepository = taskRepository;
         this.taskOwnerRepository = taskOwnerRepository;
@@ -60,6 +63,7 @@ public class DataSeeder implements ApplicationRunner {
         this.dailyTodoRepository = dailyTodoRepository;
         this.operationLogRepository = operationLogRepository;
         this.passwordEncoder = passwordEncoder;
+        this.jdbc = jdbc;
     }
 
     @Override
@@ -84,13 +88,17 @@ public class DataSeeder implements ApplicationRunner {
         seedLogComments();
         seedDailyPlan();
         seedOperationTrail();
+        seedCrmDemo();
+        seedCrmStaff();
     }
 
     /** 四个部门各铺一套：每个同事账号每天 3—4 项，其中至少一项是跨天任务。 */
     private void seedDailyPlan() {
         LocalDate today = LocalDate.now();
         LocalDate start = today.minusDays(7);
-        LocalDate end = today.withDayOfMonth(today.lengthOfMonth());
+        // 演示数据持续铺到两个月后的月末，保证任务列表跨年也能看到后续月份。
+        LocalDate horizon = today.plusMonths(2);
+        LocalDate end = horizon.withDayOfMonth(horizon.lengthOfMonth());
         String[][] depts = {
                 {"产品", "manager,lin,zhou,wang,liu"},
                 {"市场", "zhao,chen,sun"},
@@ -222,14 +230,6 @@ public class DataSeeder implements ApplicationRunner {
         saveHighlightIfAbsent("h-d5", "dispatch", "", 5, "双十一活动文案终审", "", "t10");
         saveHighlightIfAbsent("h-d6", "dispatch", "", 6, "App 性能优化方案评审", "", "t12");
         saveHighlightIfAbsent("h-d7", "dispatch", "", 7, "各部门招聘需求汇总", "", "t15");
-        // 个人事项：为管理者与骨干补齐
-        saveHighlightIfAbsent("h-p4", "personal", "manager", 1, "本周需求优先级确认", "", "t2");
-        saveHighlightIfAbsent("h-p5", "personal", "manager", 2, "周例会材料准备", "", "t5");
-        saveHighlightIfAbsent("h-p6", "personal", "manager", 3, "季度 OKR 复盘推进", "", "t17");
-        saveHighlightIfAbsent("h-p7", "personal", "zhou", 1, "任务模块测试清单", "", "t6");
-        saveHighlightIfAbsent("h-p8", "personal", "zhou", 2, "移动端交互原型检查", "", "t3");
-        saveHighlightIfAbsent("h-p9", "personal", "chen", 1, "用户反馈整理", "", "t20");
-        saveHighlightIfAbsent("h-p10", "personal", "chen", 2, "月度数据报表", "", "t28");
     }
 
     private void seedLogComments() {
@@ -652,23 +652,172 @@ public class DataSeeder implements ApplicationRunner {
             h.setEnabled(true);
             highlightRepository.save(h);
         }
+    }
 
-        String[][] personal = {
-            {"h-p1", "lin", "1", "t22", "客户反馈清单整理"},
-            {"h-p2", "lin", "2", "t26", "用户旅程地图梳理"},
-            {"h-p3", "lin", "3", "t18", "产品需求评审会议"}
-        };
-        for (String[] row : personal) {
-            Highlight h = new Highlight();
-            h.setId(row[0]);
-            h.setKind("personal");
-            h.setAudience(row[1]);
-            h.setPosition(Integer.parseInt(row[2]));
-            h.setTaskId(row[3]);
-            h.setTitle(row[4]);
-            h.setContent("");
-            h.setEnabled(true);
-            highlightRepository.save(h);
+    /** 二期 CRM 演示数据：客户、会员权益、业务记录与营收，仅在 CRM 空库时写入。 */
+    private void seedCrmDemo() {
+        if (tableCount("crm_customers") > 0) return;
+        customer("crm-customer-1", "恒远科技", "COMPANY", "010-8820 1630", "恒远科技控股有限公司",
+                "年度企业参访与私宴合作客户，重点关注会员权益使用。", "lin");
+        customer("crm-customer-2", "星河传媒", "COMPANY", "021-6632 8891", "星河传媒集团",
+                "年度观演卡客户，演出票务需求稳定。", "zhao");
+        customer("crm-customer-3", "蓝湾地产", "COMPANY", "0755-8821 6077", "蓝湾地产发展有限公司",
+                "高端私宴与会员活动合作方。", "zhao");
+        customer("crm-customer-4", "云启软件", "COMPANY", "010-5566 2108", "云启软件科技有限公司",
+                "线下沙龙与员工福利采购客户。", "lin");
+        customer("crm-customer-5", "林晚晴", "PERSON", "138 0013 8000", "",
+                "票务年卡会员，常参加会员专属活动。", "zhao");
+        customer("crm-customer-6", "周砚", "PERSON", "139 1188 2046", "",
+                "商城高频会员，关注新品与积分权益。", "lin");
+        customer("crm-customer-7", "青禾教育", "COMPANY", "010-6708 5521", "青禾教育科技股份有限公司",
+                "企业参访与员工培训合作客户。", "lin");
+        customer("crm-customer-8", "远航物流", "COMPANY", "010-5321 9987", "远航物流集团",
+                "商城批量采购客户，续约意愿较强。", "lin");
+
+        membership("crm-membership-1", "crm-customer-1", "MALL", "企业会员·金卡", "2026-01-01", "2027-12-31", true);
+        membership("crm-membership-2", "crm-customer-2", "TICKET_ANNUAL", "年度观演卡", "2026-03-01", "2027-02-28", true);
+        membership("crm-membership-3", "crm-customer-3", "SERVICE", "私宴年度服务", "2026-06-01", "2027-05-31", true);
+        membership("crm-membership-4", "crm-customer-5", "TICKET_ANNUAL", "尊享年卡", "2026-01-15", "2027-01-14", true);
+        membership("crm-membership-5", "crm-customer-6", "MALL", "商城银卡", "2026-05-01", "2027-04-30", true);
+        membership("crm-membership-6", "crm-customer-7", "SERVICE", "企业参访服务包", "2026-09-01", "2027-08-31", true);
+        membership("crm-membership-7", "crm-customer-8", "MALL", "商城企业会员", "2026-02-01", "2027-01-31", true);
+        membership("crm-membership-8", "crm-customer-4", "SERVICE", "沙龙与服务包", "2026-10-01", "2027-09-30", true);
+
+        entitlement("crm-ent-1", "crm-membership-1", "商城采购额度", 20);
+        entitlement("crm-ent-2", "crm-membership-1", "专属客服响应", 12);
+        entitlement("crm-ent-3", "crm-membership-2", "演出观演权益", 12);
+        entitlement("crm-ent-4", "crm-membership-2", "后台探班权益", 2);
+        entitlement("crm-ent-5", "crm-membership-3", "私宴场次", 6);
+        entitlement("crm-ent-6", "crm-membership-4", "演出观演权益", 10);
+        entitlement("crm-ent-7", "crm-membership-4", "会员专属活动", 4);
+        entitlement("crm-ent-8", "crm-membership-5", "商城积分兑换", 8);
+        entitlement("crm-ent-9", "crm-membership-6", "企业参访场次", 4);
+        entitlement("crm-ent-10", "crm-membership-7", "商城采购额度", 30);
+        entitlement("crm-ent-11", "crm-membership-8", "沙龙参与名额", 6);
+
+        usage("crm-use-1", "crm-ent-1", "2026-11-18", 2, "恒远科技商城采购核销");
+        usage("crm-use-2", "crm-ent-3", "2026-11-22", 1, "星河传媒年度观演卡第 5 次使用");
+        usage("crm-use-3", "crm-ent-6", "2026-11-25", 1, "林晚晴使用观演权益");
+        usage("crm-use-4", "crm-ent-7", "2026-11-20", 1, "参加会员专属品鉴活动");
+        usage("crm-use-5", "crm-ent-5", "2026-10-18", 1, "蓝湾地产私宴首场");
+        usage("crm-use-6", "crm-ent-9", "2026-11-20", 1, "青禾教育企业参访接待");
+        usage("crm-use-7", "crm-ent-10", "2026-11-26", 3, "远航物流批量采购");
+        usage("crm-use-8", "crm-ent-11", "2026-11-12", 2, "云启软件沙龙报名");
+
+        business("crm-business-1", "crm-customer-1", "BUSINESS_VISIT", "恒远科技年度企业参访",
+                "2026-11-20", "COMPLETED", "lin", "参访产品与交付团队，确认下一季度合作方向。",
+                new String[]{"lin", "manager", "chen"});
+        business("crm-business-2", "crm-customer-2", "TICKETING", "星河传媒年度观演卡团购",
+                "2026-11-22", "COMPLETED", "zhao", "完成年度观演卡续费与演出场次确认。",
+                new String[]{"zhao", "sun"});
+        business("crm-business-3", "crm-customer-3", "PRIVATE_BANQUET", "蓝湾地产年度答谢私宴",
+                "2026-12-05", "PLANNED", "zhao", "确认菜单、席位与现场服务流程。",
+                new String[]{"zhao", "chen", "wu"});
+        business("crm-business-4", "crm-customer-4", "SALON", "云启软件线下产品沙龙",
+                "2026-12-12", "PLANNED", "lin", "围绕企业协作场景组织专场沙龙。",
+                new String[]{"lin", "li", "zhang"});
+        business("crm-business-5", "crm-customer-5", "MEMBER_SERVICE", "林晚晴年卡会员权益服务",
+                "2026-11-25", "IN_PROGRESS", "zhao", "跟进观演权益预约与专属活动邀请。",
+                new String[]{"zhao"});
+        business("crm-business-6", "crm-customer-7", "BUSINESS_VISIT", "青禾教育企业参访",
+                "2026-12-18", "PLANNED", "lin", "安排产研团队接待与产品演示。",
+                new String[]{"lin", "wu", "wang"});
+        business("crm-business-7", "crm-customer-8", "MALL_ORDER", "远航物流双十二批量采购",
+                "2026-11-18", "COMPLETED", "lin", "客户完成年度员工福利第一批采购。",
+                new String[]{"lin"});
+        business("crm-business-8", "crm-customer-1", "SALON", "恒远科技高管闭门沙龙",
+                "2027-01-15", "PLANNED", "zhao", "围绕会员权益升级组织闭门交流。",
+                new String[]{"zhao", "sun", "chen"});
+        business("crm-business-9", "crm-customer-2", "TICKETING", "星河传媒春季演出包场",
+                "2027-01-20", "PLANNED", "zhao", "确认包场场次与票务分配。",
+                new String[]{"zhao"});
+        business("crm-business-10", "crm-customer-3", "MEMBER_SERVICE", "蓝湾地产会员专属服务",
+                "2027-01-08", "PLANNED", "lin", "跟进年度私宴权益与专属活动安排。",
+                new String[]{"lin"});
+        business("crm-business-11", "crm-customer-4", "PRIVATE_BANQUET", "云启软件年终客户私宴",
+                "2026-12-28", "PLANNED", "zhao", "确认年终答谢私宴场地与名单。",
+                new String[]{"zhao", "wu"});
+        business("crm-business-12", "crm-customer-7", "MALL_ORDER", "青禾教育员工福利采购",
+                "2026-11-26", "COMPLETED", "lin", "完成员工福利商城订单交付。",
+                new String[]{"lin", "wang"});
+
+        revenue("crm-revenue-1", "crm-business-1", "2026-11-20", "128000.00", "RECEIVED", "AP-20261120-01");
+        revenue("crm-revenue-2", "crm-business-2", "2026-11-22", "56000.00", "RECEIVED", "TK-20261122-08");
+        revenue("crm-revenue-3", "crm-business-7", "2026-11-18", "23800.00", "RECEIVED", "MALL-20261118-233");
+        revenue("crm-revenue-4", "crm-business-5", "2026-11-25", "6800.00", "PENDING", "SVC-20261125-02");
+        revenue("crm-revenue-5", "crm-business-12", "2026-11-26", "12800.00", "PENDING", "MALL-20261126-310");
+        revenue("crm-revenue-6", "crm-business-2", "2026-11-24", "8000.00", "REFUNDED", "RF-20261124-01");
+    }
+
+    /** 二期员工档案演示数据：岗位职责、劳动合同与 CRM 岗位权限。 */
+    private void seedCrmStaff() {
+        if (tableCount("crm_staff") > 0) return;
+        jdbc.sql("INSERT IGNORE INTO crm_roles(user_id, role) VALUES(?,?)").params("lin", "OPERATIONS").update();
+        jdbc.sql("INSERT IGNORE INTO crm_roles(user_id, role) VALUES(?,?)").params("zhao", "OPERATIONS").update();
+        jdbc.sql("INSERT IGNORE INTO crm_roles(user_id, role) VALUES(?,?)").params("chen", "FINANCE").update();
+        jdbc.sql("INSERT IGNORE INTO crm_roles(user_id, role) VALUES(?,?)").params("wu", "HR").update();
+        staff("lin", "业务运营专员", "负责重点客户日常维护、企业参访与活动执行，定期更新客户档案与业务记录。");
+        staff("zhao", "客户成功主管", "负责会员权益服务、私宴与演出票务业务，统筹客户续约与满意度跟进。");
+        staff("chen", "商务结算专员", "负责营收台账核对、订单结算与退款跟踪，按月输出营收报表。");
+        staff("wu", "人力资源主管", "负责员工档案、劳动合同与到期提醒，组织招聘、培训与员工关系工作。");
+        staff("li", "技术负责人", "负责技术方案评审、系统交付与线上稳定性，参与企业参访的技术讲解。");
+        contract("crm-contract-1", "lin", "劳动合同（2026 年度）", "2026-01-01", "2026-12-15", true);
+        contract("crm-contract-2", "zhao", "劳动合同（2026—2027）", "2026-03-01", "2027-02-28", true);
+        contract("crm-contract-3", "chen", "劳动合同（2026 年度）", "2026-02-01", "2027-01-31", true);
+        contract("crm-contract-4", "wu", "劳动合同（2025—2026）", "2025-12-01", "2026-12-31", true);
+        contract("crm-contract-5", "li", "劳动合同（2026—2027）", "2026-06-01", "2027-05-31", true);
+    }
+
+    private int tableCount(String table) {
+        return jdbc.sql("SELECT COUNT(*) FROM " + table).query(Integer.class).single();
+    }
+
+    private void customer(String id, String name, String type, String phone, String company, String notes, String ownerId) {
+        String normPhone = phone == null ? null : phone.strip().replaceAll("[\\s\\-()]", "").replaceFirst("^\\+86", "");
+        if (normPhone != null && normPhone.isEmpty()) normPhone = null;
+        jdbc.sql("INSERT INTO crm_customers(id,name,type,phone,phone_normalized,company,notes) VALUES(?,?,?,?,?,?,?)")
+                .params(id, name, type, phone, normPhone, company, notes).update();
+        jdbc.sql("INSERT INTO crm_customer_owners(customer_id,user_id) VALUES(?,?)")
+                .params(id, ownerId).update();
+    }
+
+    private void membership(String id, String customerId, String kind, String tier, String startsOn, String endsOn, boolean active) {
+        jdbc.sql("INSERT INTO crm_memberships(id,customer_id,kind,tier,starts_on,ends_on,active) VALUES(?,?,?,?,?,?,?)")
+                .params(id, customerId, kind, tier, startsOn, endsOn, active).update();
+    }
+
+    private void entitlement(String id, String membershipId, String name, int quantity) {
+        jdbc.sql("INSERT INTO crm_entitlements(id,membership_id,name,quantity) VALUES(?,?,?,?)")
+                .params(id, membershipId, name, quantity).update();
+    }
+
+    private void usage(String id, String entitlementId, String usedOn, int quantity, String notes) {
+        jdbc.sql("INSERT INTO crm_usage(id,entitlement_id,used_on,quantity,notes) VALUES(?,?,?,?,?)")
+                .params(id, entitlementId, usedOn, quantity, notes).update();
+    }
+
+    private void business(String id, String customerId, String kind, String title, String businessDate,
+                          String status, String ownerId, String notes, String[] participants) {
+        jdbc.sql("INSERT INTO crm_business(id,customer_id,kind,title,business_date,status,owner_id,notes) VALUES(?,?,?,?,?,?,?,?)")
+                .params(id, customerId, kind, title, businessDate, status, ownerId, notes).update();
+        for (String userId : participants) {
+            jdbc.sql("INSERT INTO crm_participants(business_id,user_id) VALUES(?,?)")
+                    .params(id, userId).update();
         }
+    }
+
+    private void revenue(String id, String businessId, String entryDate, String amount, String status, String referenceNo) {
+        jdbc.sql("INSERT INTO crm_revenue(id,business_id,entry_date,amount,status,reference_no) VALUES(?,?,?,?,?,?)")
+                .params(id, businessId, entryDate, new java.math.BigDecimal(amount), status, referenceNo).update();
+    }
+
+    private void staff(String userId, String positionName, String duties) {
+        jdbc.sql("INSERT INTO crm_staff(user_id,position_name,duties) VALUES(?,?,?)")
+                .params(userId, positionName, duties).update();
+    }
+
+    private void contract(String id, String userId, String title, String startsOn, String endsOn, boolean active) {
+        jdbc.sql("INSERT INTO crm_contracts(id,user_id,title,starts_on,ends_on,active,file_name) VALUES(?,?,?,?,?,?,NULL)")
+                .params(id, userId, title, startsOn, endsOn, active).update();
     }
 }

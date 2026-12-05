@@ -1,11 +1,11 @@
+import { createMobileCrm } from './crm.js';
 import { pickDate, closeDatePicker, datePickerOpen } from './date-picker.js';
 import {
-  USERS, STATUS, PRIORITY, dateKey, dayOffset, minuteKey, userById, isManager, isSupervisor, isGlobal,
-  visibleTasks, visibleLogs, recentLogs, canSeeTask, canManageTask, canWorkOnTask, canEditLog, canViewLog,
-  requestTaskChange, reviewTaskChange, visibleRequests, canReviewRequest,
-  updateTaskDetail, completeTask, saveLog, togglePin, allowedAssignees,
-  calendarDays, shiftCalendar, isOverdue, taskStartAt, taskOccursOn, calendarWeekLayout, logSections, composeLogSections,
-  isDemoLog, taskMatchesQuery, taskDayLayout, isValidDate, canSeeUser
+  USERS, STATUS, PRIORITY, dateKey, dayOffset, userById, isManager, isGlobal,
+  visibleTasks, visibleLogs, canManageTask, canDeleteTask, canWorkOnTask, canEditLog, canViewLog,
+  visibleRequests, canReviewRequest, shiftCalendar, isOverdue, taskStartAt, taskOccursOn,
+  calendarMonthLayout, logSections, composeLogSections, isDemoLog, taskMatchesQuery,
+  taskDayLayout, isValidDate, canSeeUser, calendarDates
 } from './domain.js';
 
 const root = document.querySelector('#app'), modal = document.querySelector('#modal'), toast = document.querySelector('#toast');
@@ -16,11 +16,15 @@ const state = { token: localStorage.getItem('pandora.token'), user: null, route:
   directoryTaskFilters: {query:'',priority:'',filter:'all'}, directoryContacts: {}, directoryLoading: false, directoryError: '',
   calendarMode: 'month', calendarDate: dateKey(), todoDate: dateKey(), todoMode: 'week', logRange: '7', logQuery: '', logComments: {},
   logFrom: '', logTo: '', messageFilter: 'all',
-  taskQuery: '', taskPriority: '', logHistoryLoaded: false, logLoading: false, logError: '', taskView: 'calendar', logArchive: false, db: null,
-  calendarMetadata: { years: readCalendarCache(), loading: {}, errors: {} } };
-const APP_VERSION = '0.5.24';
+  taskQuery: '', taskPriority: '', logHistoryLoaded: false, logLoading: false, logError: '', taskView: 'calendar', prevTaskView: 'calendar', db: null,
+  calendarMetadata: { years: readCalendarCache(), loading: {}, errors: {} },
+  calendarTasks: { ranges: {}, loading: {}, errors: {} },
+  calendarLogs: { weeks: {}, loading: {}, errors: {} } };
+const APP_VERSION = '0.5.31';
 let observedToday = dateKey(), midnightTimer, deferredRender = false, deferredTodoDate = '', workspaceLoad = 0;
 let todoDateVersion = 0;
+let sessionCheck = null;
+const busyActions = new Set();
 
 function validCalendarMetadata(data, year) {
   return data?.year === Number(year) && typeof data.published === 'boolean'
@@ -69,10 +73,10 @@ async function api(path, options = {}) {
     res = await fetch(API + path, {
       ...options,
       signal: controller.signal,
-      headers: { 'Content-Type': 'application/json', ...(requestToken ? { Authorization: 'Bearer ' + requestToken } : {}) }
+      headers: { 'Content-Type': 'application/json', ...(requestToken ? { Authorization: 'Bearer ' + requestToken } : {}), ...options.headers }
     });
   } catch {
-    throw new Error('暂时无法连接服务，请检查网络连接后重试');
+    throw Object.assign(new Error('暂时无法连接服务，请检查网络连接后重试'), {status:0});
   } finally {
     clearTimeout(timer);
   }
@@ -81,13 +85,19 @@ async function api(path, options = {}) {
     // failed endpoint. Confirm the session before discarding a valid login.
     if (state.token !== requestToken) throw new Error('登录状态已变更，请重试');
     if (requestToken && path !== '/auth/me') {
-      await api('/auth/me');
+      if (!sessionCheck || sessionCheck.token !== requestToken) {
+        const promise = api('/auth/me').finally(() => {
+          if (sessionCheck?.promise === promise) sessionCheck = null;
+        });
+        sessionCheck = { token: requestToken, promise };
+      }
+      await sessionCheck.promise;
       throw new Error('该功能暂时无法加载，请稍后重试');
     }
     logout(); throw new Error('登录已过期，请重新登录');
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || '请求失败');
+  if (!res.ok) throw Object.assign(new Error(data.error || '请求失败'), {status:res.status});
   return data;
 }
 
@@ -95,14 +105,19 @@ async function loadWorkspace() {
   const token = state.token;
   const load = ++workspaceLoad;
   const dateVersion = todoDateVersion;
-  const data = await api('/workspace');
+  const previousTasks = state.db?.tasks || [];
+  const headers = {'X-Pandora-Workspace':'compact'};
+  if (state.db?.taskVersion) headers['X-Pandora-Tasks-Version'] = state.db.taskVersion;
+  const data = await api('/workspace', {headers});
   if (state.token !== token || load !== workspaceLoad) return;
   // History may have completed while this workspace request was in flight.
   const cachedLogs = state.logHistoryLoaded ? state.db?.logs || [] : [];
   // A snapshot requested before a confirmed move/undo must not restore old dates.
   if (dateVersion !== todoDateVersion) data.db.todos = state.db.todos;
+  if (!Array.isArray(data.db.tasks)) data.db.tasks = previousTasks;
   state.user = data.user;
   state.db = data.db;
+  if (data.db.tasks !== previousTasks) state.calendarTasks.ranges = {};
   if (state.logHistoryLoaded) {
     const logs = new Map(cachedLogs.map(log => [log.id, log]));
     for (const log of state.db.logs || []) logs.set(log.id, log);
@@ -110,6 +125,47 @@ async function loadWorkspace() {
   }
   USERS.length = 0;
   USERS.push(...(state.db.members || []));
+  if (modal.open && modal.dataset.task && !visibleTasks(state.db, user()).some(task => task.id === modal.dataset.task)) close();
+  updateDirectReviewerNote(modal.querySelector('[data-direct-reviewer]')?.closest('form'));
+  void crm.updateAccess();
+}
+
+function calendarTaskRange() {
+  const dates = calendarDates(state.calendarMode, state.calendarDate);
+  return {from:dates[0], to:dates.at(-1), key:`${dates[0]}:${dates.at(-1)}`};
+}
+function currentCalendarTasks() {
+  const range = calendarTaskRange(), cached = state.calendarTasks.ranges[range.key];
+  if (cached) return cached.tasks;
+  return visibleTasks(state.db, user()).filter(task => task.owners.includes(user().id)
+    && taskStartAt(task).slice(0,10) <= range.to && task.dueAt.slice(0,10) >= range.from);
+}
+async function loadCalendarTasks(force = false) {
+  if (state.db?.calendarRangeApi !== true || state.route !== 'calendar' || state.taskView !== 'calendar') return;
+  const range = calendarTaskRange(), cache = state.calendarTasks, token = state.token;
+  const snapshot = state.db.tasks;
+  const updatedAt = cache.ranges[range.key]?.updatedAt || 0;
+  if (cache.loading[range.key] || (!force && Date.now() - updatedAt < 30000)) return;
+  cache.loading[range.key] = true;
+  delete cache.errors[range.key];
+  try {
+    const tasks = await api(`/calendar/tasks?from=${range.from}&to=${range.to}`);
+    if (state.token !== token || state.db.tasks !== snapshot) return;
+    if (!Array.isArray(tasks)) throw new Error('日历任务数据格式无效');
+    const authorized = new Map(visibleTasks(state.db, user()).map(task => [task.id, task]));
+    cache.ranges[range.key] = {tasks:tasks.filter(task => authorized.has(task.id)).map(task => {
+      const current = authorized.get(task.id);
+      return (current.revision ?? 0) > (task.revision ?? 0) ? current : {...current, ...task};
+    }).filter(task => task.owners.includes(user().id) && taskStartAt(task).slice(0,10) <= range.to
+      && task.dueAt.slice(0,10) >= range.from), updatedAt:Date.now()};
+  } catch (error) {
+    if (state.token === token && state.db.tasks === snapshot) cache.errors[range.key] = error.message;
+  } finally {
+    if (state.token === token) {
+      delete cache.loading[range.key];
+      if (calendarTaskRange().key === range.key) refreshView();
+    }
+  }
 }
 
 // Statutory holidays and make-up workdays are announced year by year in China,
@@ -136,12 +192,38 @@ async function loadCalendarMetadata(year, force = false) {
   }
 }
 
+async function loadCalendarWeekLogs(force = false) {
+  if (state.db?.logSearchApi !== true || state.route !== 'calendar' || state.taskView !== 'calendar' || state.calendarMode !== 'week') return;
+  if (state.calendarDate >= dayOffset(-6)) return;
+  const dates = calendarDates('week', state.calendarDate);
+  const from = dates[0], to = dates.at(-1), key = `${from}:${to}`;
+  const cache = state.calendarLogs, token = state.token;
+  if (cache.loading[key] || (!force && cache.weeks[key])) return;
+  cache.loading[key] = true;
+  delete cache.errors[key];
+  refreshView();
+  try {
+    const params = new URLSearchParams({ author: user().id, from, to, page: '0' });
+    const result = await api('/logs/search?' + params);
+    if (state.token !== token) return;
+    cache.weeks[key] = { items: Array.isArray(result?.items) ? result.items : [], updatedAt: Date.now() };
+  } catch (error) {
+    if (state.token === token) cache.errors[key] = error.message || '历史日志加载失败，请重试';
+  } finally {
+    if (state.token === token) {
+      delete cache.loading[key];
+      if (state.route === 'calendar' && state.taskView === 'calendar' && state.calendarMode === 'week') refreshView();
+    }
+  }
+}
+
 async function loadLogHistory() {
+  if (state.db?.logSearchApi && (state.route === 'logs' || state.taskView === 'directory')) return searchLogs();
   if (state.logHistoryLoaded || state.logLoading) return;
   const token = state.token;
   state.logLoading = true; state.logError = ''; renderLogResults();
   try {
-    const history = await api(`/logs/history?before=${dayOffset(-6)}`);
+    const history = await api(`/logs/history?before=${dayOffset(-6)}${state.db?.logSearchApi ? '&compact=true' : ''}`);
     if (state.token !== token || !state.db) return;
     const logs = new Map((state.db.logs || []).map(log => [log.id, log]));
     for (const log of history) logs.set(log.id, log);
@@ -154,10 +236,93 @@ async function loadLogHistory() {
   }
 }
 
-async function save(action, message) {
-  const returnToMessages = modal.open && modal.dataset.messages === 'request';
-  try { await action(); await loadWorkspace(); close(); render(); if (returnToMessages) openMessages(); notify(message); }
-  catch (e) { notify(e.message, true); }
+let logSearch = null;
+let logSearchTimer;
+function logSearchParams() {
+  const params = new URLSearchParams({to:state.logTo || dateKey()});
+  if (state.route === 'logs') {
+    params.set('author',user().id);
+    const from = state.logFrom || (state.logRange === '7' ? dayOffset(-6) : state.logRange === '30' ? dayOffset(-29) : '');
+    if (from) params.set('from',from);
+    if (state.logQuery.trim()) params.set('keyword',state.logQuery.trim());
+  } else {
+    params.set('author',state.directoryMember);
+    params.set('to',dateKey());
+  }
+  return params;
+}
+async function searchLogs(more = false) {
+  const params = logSearchParams();
+  const key = params.toString(), token = state.token;
+  const previous = logSearch?.key === key ? logSearch : null;
+  if (more && (!previous?.hasNext || previous.loading)) return;
+  const page = more ? previous.page + 1 : 0;
+  const current = {key,page,items:more ? previous.items : [],loading:true,hasNext:false,error:''};
+  logSearch = current;
+  refreshLogSearchView();
+  try {
+    params.set('page',page);
+    const result = await api('/logs/search?' + params);
+    if (state.token !== token || logSearch !== current) return;
+    current.items = [...new Map([...current.items,...result.items].map(log => [log.id,log])).values()];
+    current.hasNext = result.hasNext;
+  } catch (error) {
+    current.error = error.message;
+    if (more) { current.page = previous.page; current.hasNext = true; }
+  } finally {
+    current.loading = false;
+    if (state.token === token && logSearch === current) refreshLogSearchView();
+  }
+}
+function refreshLogSearchView() {
+  if (state.route === 'logs') renderLogResults();
+  else if (state.route === 'calendar' && state.taskView === 'directory' && state.directoryTab === 'logs') refreshView();
+}
+function currentLogSearch() {
+  return state.db.logSearchApi && logSearch?.key === logSearchParams().toString() ? logSearch : null;
+}
+const moreLogsButton = result => result?.hasNext && !result.loading ? button('加载更多','more-logs','','soft-button') : '';
+
+async function save(action, message, { keepOpen = false } = {}) {
+  const token = state.token;
+  const activeDialog = modal.firstElementChild;
+  const returnToMessages = !keepOpen && modal.open && modal.dataset.messages === 'request';
+  try { await action(); }
+  catch (e) {
+    if (state.token === token) notify(e.status === 0 || e.status >= 500 ? '暂时无法确认是否已保存，请重试此操作' : e.message, true);
+    return false;
+  }
+  if (state.token !== token) return false;
+  if (!keepOpen && modal.firstElementChild === activeDialog) close();
+  notify(message);
+  await refreshAfterWrite(message, () => { render(keepOpen); if (returnToMessages && !modal.open) openMessages(); });
+  return true;
+}
+
+const pendingWrites = new WeakMap();
+async function submitWrite(form, path, values) {
+  const body = JSON.stringify(values);
+  const pending = pendingWrites.get(form);
+  const key = pending?.path === path && pending.body === body
+    ? pending.key
+    : Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2,'0')).join('');
+  pendingWrites.set(form,{path,body,key});
+  const result = await api(path,{method:'POST',body,headers:{'Idempotency-Key':key}});
+  pendingWrites.delete(form);
+  return result;
+}
+
+async function refreshAfterWrite(message, update) {
+  const token = state.token;
+  try {
+    await loadWorkspace();
+    if (state.token !== token) return;
+    await loadCalendarTasks(true);
+    if (state.token === token) update();
+    if (state.route === 'logs' && state.db?.logSearchApi) void searchLogs();
+  } catch {
+    if (state.token === token) notify(`${message}，列表暂未刷新`, true, () => refreshAfterWrite(message, update), '重试刷新');
+  }
 }
 
 async function submitOnce(form, operation) {
@@ -170,18 +335,64 @@ async function submitOnce(form, operation) {
   finally {
     delete form.dataset.submitting;
     buttons.forEach((button,index) => button.disabled = disabled[index]);
+    if (form.querySelector('[data-direct-reviewer]')) updateDirectReviewerNote(form);
   }
 }
 
-function logout() {
+const logoutKey = 'pandora.logoutToken';
+const pendingLogoutPrefix = 'pandora.pendingLogout.';
+let revoking = false;
+async function revokePendingSessions(timeoutMs = 8000) {
+  if (revoking) return false;
+  revoking = true;
+  const limit = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) ? timeoutMs : 8000;
+  let confirmed = true;
+  try {
+    for (const key of Object.keys(localStorage).filter(key => key.startsWith(pendingLogoutPrefix))) {
+      try {
+        const response = await fetch(API + '/auth/logout', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({logoutToken:localStorage.getItem(key)}),
+          keepalive:true,
+          signal:AbortSignal.timeout(limit)
+        });
+        if (response.ok || response.status === 400) localStorage.removeItem(key);
+        else confirmed = false;
+      } catch { confirmed = false; }
+    }
+    return confirmed;
+  } finally { revoking = false; }
+}
+async function logoutOnDevice() {
+  const token = localStorage.getItem(logoutKey);
+  if (token) localStorage.setItem(pendingLogoutPrefix + token, token);
+  await crm.revokeSession();
+  let confirmed = true;
+  if (token) {
+    confirmed = await revokePendingSessions(1500);
+  }
+  logout(true);
+  if (token) {
+    notify(confirmed ? '已退出登录' : '已退出本机，联网后将确认服务端退出');
+  }
+}
+function logout(crmRevoked = false) {
+  crm.reset(crmRevoked);
   localStorage.removeItem('pandora.token');
+  localStorage.removeItem(logoutKey);
   state.token = null; state.user = null; state.db = null; state.route = 'dashboard';
+  clearTimeout(logSearchTimer); logSearch = null;
   state.logHistoryLoaded = false; state.logLoading = false; state.logError = ''; state.logRange = '7'; state.logQuery = '';
   state.directoryMember = ''; state.directoryTaskFilters={query:'',priority:'',filter:'all'}; state.directoryTab = 'tasks'; state.directoryQuery = '';
   state.directoryContacts = {}; state.directoryLoading = false; state.directoryError = '';
-  state.taskQuery = ''; state.taskPriority = ''; state.filter = 'all';
+  state.taskQuery = ''; state.taskPriority = ''; state.filter = 'all'; state.taskView = 'calendar'; state.prevTaskView = 'calendar';
+  state.calendarDate = dateKey(); state.calendarMode = 'month'; state.todoDate = dateKey(); state.todoMode = 'week'; state.directoryDate = dateKey();
   resetLogFilters(); state.messageFilter = 'all'; state.logComments = {};
   state.calendarMetadata = { years: {}, loading: {}, errors: {} };
+  state.calendarTasks = { ranges: {}, loading: {}, errors: {} };
+  state.calendarLogs = { weeks: {}, loading: {}, errors: {} };
+  sessionCheck = null;
+  busyActions.clear();
   close(); render();
 }
 
@@ -269,18 +480,19 @@ function insertLogTodos() {
   if (value.length > content.maxLength) return notify('带入后超出字数限制，请精简正文后重试',true);
   content.value = value; content.focus(); content.setSelectionRange(value.length,value.length);
 }
-function notify(text, error = false, undo = null) {
+function notify(text, error = false, action = null, actionLabel = '撤销') {
   toast.textContent = text; toast.dataset.type = error ? 'error' : 'success'; toast.classList.add('toast--show');
-  if (undo) {
-    const control = document.createElement('button'); control.type = 'button'; control.textContent = '撤销';
-    control.onclick = async () => { control.disabled = true; await undo(); };
+  if (action) {
+    const control = document.createElement('button'); control.type = 'button'; control.textContent = actionLabel;
+    control.onclick = async () => { control.disabled = true; await action(); };
     toast.append(control);
   }
-  clearTimeout(notify.timer); notify.timer = setTimeout(() => toast.classList.remove('toast--show'), undo ? 10000 : 3000);
+  clearTimeout(notify.timer); notify.timer = setTimeout(() => toast.classList.remove('toast--show'), action ? 10000 : 3000);
 }
 function open(title, body) {
-  modal.classList.remove('todo-dialog');
+  modal.classList.remove('todo-dialog', 'request-dialog--review');
   modal.dataset.log = '';
+  modal.dataset.task = '';
   modal.dataset.todo = '';
   modal.dataset.messages = '';
   modal.innerHTML = `<div class="modal-head"><h2 id="modal-title">${esc(title)}</h2><button class="icon-button" aria-label="关闭" data-close>×</button></div>${body}`;
@@ -311,7 +523,7 @@ function reportContent(content) {
   if (sections.content === content) return `<p class="log-content">${esc(content)}</p>`;
   return `<div class="report-sections">${[['今日完成',sections.content],['下一步计划',sections.plan],['问题与协助',sections.issues]].map(([title,text]) => `<section><h4>${title}</h4><p class="log-content">${esc(text || '未填写')}</p></section>`).join('')}</div>`;
 }
-function logCard(l) { const author = userById(l.author); return `<article class="log-card"><div class="log-card-top"><b>${esc(author?.name)}</b><span>${l.date}${l.date === dateKey() ? ' · 今天' : ''}</span></div><small class="log-author-info">${esc(author?.department || '')} · ${esc(author?.roleName || author?.role || '')}</small>${isDemoLog(l) ? '<p class="demo-log-note">演示记录 · 不计入提交统计</p>' : ''}<h3>${button(esc(l.title), 'log', l.id, 'log-title-button')}</h3>${l.tagId ? tagBadge(l) : ''}${reportContent(l.content)}${l.versions?.length ? `<small>保留 ${l.versions.length} 次修改记录</small>` : ''}</article>`; }
+function logCard(l) { const author = userById(l.author); return `<article class="log-card"><div class="log-card-top"><b>${esc(author?.name)}</b><span>${l.date}${l.date === dateKey() ? ' · 今天' : ''}</span></div><small class="log-author-info">${esc(author?.department || '')} · ${esc(author?.roleName || author?.role || '')}</small>${isDemoLog(l) ? '<p class="demo-log-note">演示记录 · 不计入提交统计</p>' : ''}<h3>${button(esc(l.title), 'log', l.id, 'log-title-button')}</h3>${l.tagId ? tagBadge(l) : ''}${l.excerpt === undefined ? reportContent(l.content) : `<p class="log-content">${esc(l.excerpt)}</p>`}${l.versions?.length ? `<small>保留 ${l.versions.length} 次修改记录</small>` : ''}</article>`; }
 
 function loginPage() {
   return `<div class="login-page"><div class="login-card"><div class="brand login-brand"><span class="brand-mark">P</span><strong>潘多拉</strong></div><h1>欢迎回来</h1><p class="login-sub">登录你的工作账号</p><form data-form="login"><label>手机号或姓名<input name="identifier" required autocomplete="username" placeholder="请输入手机号或姓名"></label><label>密码<input type="password" name="password" required autocomplete="current-password" placeholder="请输入密码"></label><button class="primary-button login-button" type="submit">登录</button></form><p class="help-note">账号由公司管理员创建，无法登录时请联系管理员。</p></div></div>`;
@@ -328,7 +540,7 @@ function dashboard() {
   const highlights = state.db.highlights || [];
   const company = highlights.filter(h => h.kind === 'company' && h.enabled !== false).sort((a, b) => a.position - b.position).slice(0, 10);
   const today = dateKey();
-    const highlightRows = list => list.map(h => `<button class="tile-row" data-action="highlight" data-id="${esc(h.id)}"><span class="tile-rank">${String(h.position).padStart(2,'0')}</span><span class="tile-row-main"><b>${esc(h.title)}</b><small>${esc(h.content)}</small></span></button>`).join('');
+  const highlightRows = list => list.map(h => `<button class="tile-row" data-action="highlight" data-id="${esc(h.id)}"><span class="tile-rank">${String(h.position).padStart(2,'0')}</span><span class="tile-row-main"><b>${esc(h.title)}</b><small>${esc(h.content)}</small></span></button>`).join('');
   const chevron = '<svg class="tile-arrow" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const tile = (title, action, content, count) => `<section class="dashboard-tile"><header><div>${count ? `<span>${count}</span>` : ''}<h2>${title}</h2></div><button class="tile-open" data-action="${action}" ${action === 'todo-calendar' ? `aria-expanded="${state.todoMode === 'month'}" aria-label="${state.todoMode === 'month' ? '收起月视图' : '展开月视图'}"` : `aria-label="打开${title}"`}>${chevron}</button></header><div class="tile-content${action === 'todo-calendar' ? '' : ' tile-scroll'}"${action === 'todo-calendar' ? '' : ` role="region" aria-label="${title}列表，可上下滑动" tabindex="0"`}>${content}</div></section>`;
   const taskRows = (list, emptyText) => list.length ? list.map(t => `<button class="tile-row" data-action="task" data-id="${esc(t.id)}"><span class="tile-marker tile-marker--${t.priority}"></span><span class="tile-row-main"><b>${esc(t.title)}</b><small>${STATUS[t.status]} · ${dueText(t.dueAt)}</small></span></button>`).join('') : `<p class="tile-empty">${emptyText}</p>`;
@@ -342,8 +554,6 @@ function dashboard() {
 }
 
 // ============ 每日事项 ============
-const todoDayKey = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-
 function todoCalendarHtml(compact = false) {
   const [year, month] = state.todoDate.split('-').map(Number);
   const first = new Date(year, month - 1, 1);
@@ -354,14 +564,14 @@ function todoCalendarHtml(compact = false) {
   const daysInMonth = new Date(year,month,0).getDate();
   const cells = Array.from({ length: isMonth ? Math.ceil((first.getDay()+daysInMonth)/7)*7 : 7 }, (_, i) => {
     const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
-    const key = todoDayKey(d);
+    const key = dateKey(d);
     const items = todos.filter(t => t.date === key);
     return `<article class="todo-month-cell ${d.getMonth() === month - 1 ? '' : 'is-out'} ${key === state.todoDate ? 'is-selected' : ''} ${key === dateKey() ? 'is-today' : ''}" data-todo-drop="${key}" data-past="${key < dateKey()}"><button class="todo-date" data-action="todo-select" data-id="${key}" aria-pressed="${key === state.todoDate}" aria-label="查看 ${key} 事项">${d.getDate()}</button>${isMonth ? items.slice(0, 3).map(t => `<button style="${todoColorStyle(t)}" class="todo-drag-item ${t.done ? 'is-done' : ''}" draggable="true" data-todo-drag="${esc(t.id)}" data-action="todo-reschedule" data-id="${esc(t.id)}" title="${esc(t.title)}；长按拖动可改期">${esc(t.title)}</button>`).join('') : `<span class="todo-date-count">${items.length ? `${items.length} 项` : ''}</span>`}${isMonth && items.length > 3 ? `<button class="calendar-more" data-action="todo-overflow" data-id="${key}" aria-label="查看 ${key} 全部 ${items.length} 项事项">+${items.length - 3}</button>` : ''}</article>`;
   }).join('');
   return `<div class="todo-calendar todo-calendar--${state.todoMode}" id="todo-calendar">
     <header class="todo-cal-head"><button class="icon-button" data-action="todo-month-prev" aria-label="${isMonth ? '上个月' : '上一周'}">‹</button><button class="todo-month-title" data-action="todo-jump" aria-label="选择事项日期">${year} 年 ${month} 月</button><button class="text-button" data-action="todo-today">今天</button><button class="icon-button" data-action="todo-month-next" aria-label="${isMonth ? '下个月' : '下一周'}">›</button></header>
-    <div class="todo-week">${['日', '一', '二', '三', '四', '五', '六'].map(w => `<span>${w}</span>`).join('')}</div>
-    <div class="todo-grid">${cells}</div>
+    <div class="todo-grid-scroll"${isMonth ? ' role="region" aria-label="事项月历，可左右滑动" tabindex="0"' : ''}><div class="todo-grid-inner"><div class="todo-week">${['日', '一', '二', '三', '四', '五', '六'].map(w => `<span>${w}</span>`).join('')}</div>
+    <div class="todo-grid">${cells}</div></div></div>
     ${todoDayHtml()}<p class="todo-drag-tip">${compact ? '长按事项拖到其他日期，或点开事项改期' : '拖动事项到其他日期，也可使用“改期”'}</p>
   </div>`;
 }
@@ -374,14 +584,6 @@ function todoDayHtml() {
       <div class="todo-list">${dayTodos.map(t => `<div style="${todoColorStyle(t)}" class="todo-item ${t.done ? 'is-done' : ''}" draggable="true" data-todo-drag="${esc(t.id)}"><button class="todo-check" data-action="todo-toggle" data-id="${esc(t.id)}" aria-label="切换完成">${t.done ? '✓' : ''}</button><button class="todo-item-title" data-action="todo-reschedule" data-id="${esc(t.id)}">${esc(t.title)}</button>${button('颜色', 'todo-color', t.id, 'text-button todo-color-button')}${button('改期', 'todo-reschedule', t.id, 'text-button')}<button class="todo-remove" data-action="todo-delete" data-id="${esc(t.id)}" aria-label="删除事项">×</button></div>`).join('') || '<p class="panel-note">这一天还没有事项</p>'}</div>
       <form class="todo-form" data-form="todo" data-date="${state.todoDate}"><input name="title" maxlength="120" required placeholder="添加事项，例如：提交周报"><button class="soft-button" type="submit">添加</button></form>
     </section>`;
-}
-
-function openTodoCalendar(date = state.todoDate) {
-  state.todoDate = date;
-  state.todoMode = 'month';
-  if (modal.open) close();
-  state.route = 'dashboard'; render();
-  root.querySelector('.todo-calendar')?.scrollIntoView({block:'nearest'});
 }
 
 function openTodoDay(date = state.todoDate) {
@@ -400,18 +602,44 @@ function refreshTodoDialog() {
 
 function shiftTodoMonth(delta) {
   const [year, month] = state.todoDate.split('-').map(Number);
-  state.todoDate = state.todoMode === 'week' ? dayOffset(delta * 7, state.todoDate) : todoDayKey(new Date(year, month - 1 + delta, Math.min(Number(state.todoDate.slice(-2)),new Date(year,month+delta,0).getDate())));
+  state.todoDate = state.todoMode === 'week' ? dayOffset(delta * 7, state.todoDate) : dateKey(new Date(year, month - 1 + delta, Math.min(Number(state.todoDate.slice(-2)),new Date(year,month+delta,0).getDate())));
   render(true);
+  scrollTodoSelection();
 }
 
-async function todoAction(path, message, method = 'POST') {
-  try {
-    await api(path, { method });
-    await loadWorkspace();
-    render();
-    refreshTodoDialog();
-    notify(message);
-  } catch (e) { notify(e.message, true); }
+// 月视图在窄屏上可横向滑动，选中日期变化后把它滚到可视区域，避免总停在 1、2 号所在的左侧列。
+function scrollTodoSelection() {
+  const scroll = root.querySelector('#todo-calendar .todo-grid-scroll');
+  const cell = scroll?.querySelector('.todo-month-cell.is-selected');
+  if (!scroll || !cell || scroll.scrollWidth <= scroll.clientWidth + 1) return;
+  const cellRect = cell.getBoundingClientRect(), scrollRect = scroll.getBoundingClientRect();
+  const target = scroll.scrollLeft + cellRect.left - scrollRect.left - (scroll.clientWidth - cellRect.width) / 2;
+  scroll.scrollLeft = Math.max(0, Math.min(target, scroll.scrollWidth - scroll.clientWidth));
+  const rect = cell.getBoundingClientRect();
+  if (rect.top < 0 || rect.bottom > window.innerHeight) cell.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+async function runExclusive(key, trigger, operation) {
+  if (busyActions.has(key)) return;
+  busyActions.add(key);
+  if (trigger) trigger.disabled = true;
+  try { return await operation(); }
+  finally {
+    busyActions.delete(key);
+    if (trigger?.isConnected) trigger.disabled = false;
+  }
+}
+
+async function todoAction(path, message, method = 'POST', trigger = null) {
+  return runExclusive(`todo:${method}:${path}`, trigger, async () => {
+    try {
+      await api(path, { method });
+      await loadWorkspace();
+      render();
+      refreshTodoDialog();
+      notify(message);
+    } catch (e) { notify(e.message, true); }
+  });
 }
 
 function taskFilters() {
@@ -451,15 +679,16 @@ function readLogFilters(form) {
 function logsPage() {
   const from = state.logFrom || (state.logRange === '7' ? dayOffset(-6) : state.logRange === '30' ? dayOffset(-29) : '');
   const to = state.logTo || dateKey(), query = state.logQuery.trim().toLowerCase();
-  const logs = visibleLogs(state.db,user()).filter(l => l.author === user().id && (!from || l.date >= from) && l.date <= to)
+  const result = currentLogSearch();
+  const logs = state.db.logSearchApi ? (result?.items || []) : visibleLogs(state.db,user()).filter(l => l.author === user().id && (!from || l.date >= from) && l.date <= to)
     .filter(l => !query || `${l.title} ${l.content}`.toLowerCase().includes(query))
     .sort((a,b) => b.date.localeCompare(a.date) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   const needsHistory = state.logRange !== '7';
-  const loading = needsHistory && state.logLoading;
-  const error = needsHistory && state.logError;
+  const loading = state.db.logSearchApi ? !result || result.loading : needsHistory && state.logLoading;
+  const error = state.db.logSearchApi ? result?.error : needsHistory && state.logError;
   const active = query || state.logFrom || state.logTo;
   return head('我的日志', '记录今日完成、下一步计划，以及需要协助的问题。其他成员日志可在公司通讯录中按权限查看。', button('写日志','new-log','','primary-button')) +
-    `<section class="log-filter" aria-busy="${loading}"><div class="segmented log-range" role="group" aria-label="日志时间范围">${[['7','近7天'],['30','近30天'],['all','全部']].map(([id,label]) => `<button class="segment ${state.logRange === id ? 'is-active' : ''}" aria-pressed="${state.logRange === id}" data-log-range="${id}">${label}</button>`).join('')}</div><form class="log-search log-discovery" data-form="log-filter"><label class="search-field"><span aria-hidden="true">⌕</span><input type="search" name="query" value="${esc(state.logQuery)}" placeholder="搜索日志标题或工作内容" aria-label="搜索日志"></label><div class="log-filter-fields"><label>日志开始日期<input name="from" type="date" data-log-select max="${dateKey()}" value="${state.logFrom}"></label><label>日志结束日期<input name="to" type="date" data-log-select max="${dateKey()}" value="${state.logTo}"></label></div></form><div class="log-filter-summary"><span role="status">${loading ? '正在加载历史日志…' : error || `共 ${logs.length} 篇日志`}</span>${error ? button('重新加载','retry-log-history','','text-button') : ''}${active ? button('清除筛选','clear-log-filters','','text-button') : ''}</div></section><section class="log-results" aria-label="日志列表">${logs.map(logCard).join('') || empty(loading ? '正在加载日志' : error ? '日志加载失败，请重试' : '这个范围内没有符合条件的日志')}</section>`;
+    `<section class="log-filter" aria-busy="${loading}"><div class="segmented log-range" role="group" aria-label="日志时间范围">${[['7','近7天'],['30','近30天'],['all','全部']].map(([id,label]) => `<button class="segment ${state.logRange === id ? 'is-active' : ''}" aria-pressed="${state.logRange === id}" data-log-range="${id}">${label}</button>`).join('')}</div><form class="log-search log-discovery" data-form="log-filter"><label class="search-field"><span aria-hidden="true">⌕</span><input type="search" name="query" value="${esc(state.logQuery)}" placeholder="搜索日志标题或工作内容" aria-label="搜索日志"></label><div class="log-filter-fields"><label>日志开始日期<input name="from" type="date" data-log-select max="${dateKey()}" value="${state.logFrom}"></label><label>日志结束日期<input name="to" type="date" data-log-select max="${dateKey()}" value="${state.logTo}"></label></div></form><div class="log-filter-summary"><span role="status">${loading ? '正在加载历史日志…' : error ? esc(error) : state.db.logSearchApi ? `已显示 ${logs.length} 篇日志` : `共 ${logs.length} 篇日志`}</span>${error ? button('重新加载','retry-log-history','','text-button') : ''}${active ? button('清除筛选','clear-log-filters','','text-button') : ''}</div></section><section class="log-results" aria-label="日志列表">${logs.map(logCard).join('') || empty(loading ? '正在加载日志' : error ? '日志加载失败，请重试' : '这个范围内没有符合条件的日志')}</section>`;
 }
 
 const messageKey = r => r.messageType === 'update' ? r.id : `${r.id}:${r.status}:${r.reviewedAt || r.createdAt}:${(r.reviews || []).map(v => `${v.reviewer}:${v.approve}`).join(',')}`;
@@ -477,14 +706,15 @@ function markMessagesRead(requests) {
   try { localStorage.setItem(`pandora.messages.${user().id}`, JSON.stringify([...new Set([...readMessages(), ...requests.map(messageKey)])].slice(-2000))); } catch { /* Storage may be unavailable in private browsing. */ }
 }
 function updateMessageCard(n) {
-  return `<article class="log-card"><div class="log-card-top"><b>${n.kind === 'tasks' ? '任务看板' : '事件纪'}更新</b><span>${stamp(n.createdAt)}</span></div><h3>${esc(n.title)}</h3><p>${esc(n.summary)}</p>${button('查看消息','notification',n.id,'soft-button')}</article>`;
+  const label = {tasks:'任务看板更新', 'contract-expiry':'合同到期提醒', 'membership-expiry':'会员到期提醒'}[n.kind] || '事件纪更新';
+  return `<article class="log-card"><div class="log-card-top"><b>${label}</b><span>${stamp(n.createdAt)}</span></div><h3>${esc(n.title)}</h3><p>${esc(n.summary)}</p>${button('查看消息','notification',n.id,'soft-button')}</article>`;
 }
 function messagesContent() {
   const read = new Set(readMessages()), all = allMessages();
-  const requests = all.filter(r => state.messageFilter === 'review' ? canReviewRequest(user(),r) : state.messageFilter === 'mine' ? r.proposer === user().id : state.messageFilter === 'results' ? r.messageType !== 'update' && r.status !== 'pending' : state.messageFilter === 'unread' ? !read.has(messageKey(r)) : ['events','tasks'].includes(state.messageFilter) ? r.messageType === 'update' && r.kind === state.messageFilter : true)
+  const requests = all.filter(r => state.messageFilter === 'review' ? canReviewRequest(user(),r) : state.messageFilter === 'mine' ? r.proposer === user().id : state.messageFilter === 'results' ? r.messageType !== 'update' && r.status !== 'pending' : state.messageFilter === 'unread' ? !read.has(messageKey(r)) : ['events','tasks','contract-expiry','membership-expiry'].includes(state.messageFilter) ? r.messageType === 'update' && r.kind === state.messageFilter : true)
     .sort((a,b) => Number(canReviewRequest(user(),b)) - Number(canReviewRequest(user(),a)) || String(b.reviewedAt || b.createdAt).localeCompare(String(a.reviewedAt || a.createdAt)));
-  return `<div class="messages-toolbar"><p>事件纪、任务看板更新与申请审核通知</p>${button('全部已读','messages-read','','soft-button')}</div>` +
-    `<section class="message-summary"><span><b>${all.filter(r => canReviewRequest(user(),r)).length}</b>待我审核</span><span><b>${all.filter(r => r.proposer === user().id && r.status === 'pending').length}</b>我的待审申请</span><span><b>${unreadMessages()}</b>未读消息</span></section><div class="segmented message-filters">${[['all','全部'],['unread','未读'],['events','事件纪'],['tasks','任务看板'],['review','待我审核'],['mine','我的申请'],['results','审核结果']].map(([id,label]) => `<button class="segment ${state.messageFilter === id ? 'is-active' : ''}" data-message-filter="${id}">${label}</button>`).join('')}</div><section class="message-list">${requests.map(r => `<div class="message-item ${read.has(messageKey(r)) ? '' : 'is-unread'}">${r.messageType === 'update' ? updateMessageCard(r) : requestCard(r)}</div>`).join('') || empty('暂无此类消息')}</section>`;
+  return `<div class="messages-toolbar"><p>业务提醒、工作更新与申请审核通知</p>${button('全部已读','messages-read','','soft-button')}</div>` +
+    `<section class="message-summary"><span><b>${all.filter(r => canReviewRequest(user(),r)).length}</b>待我审核</span><span><b>${all.filter(r => r.proposer === user().id && r.status === 'pending').length}</b>我的待审申请</span><span><b>${unreadMessages()}</b>未读消息</span></section><div class="segmented message-filters">${[['all','全部'],['unread','未读'],['events','事件纪'],['tasks','任务看板'],['review','待我审核'],['mine','我的申请'],['results','审核结果'],...(all.some(r => r.kind === 'contract-expiry') ? [['contract-expiry','合同提醒']] : []),...(all.some(r => r.kind === 'membership-expiry') ? [['membership-expiry','会员提醒']] : [])].map(([id,label]) => `<button class="segment ${state.messageFilter === id ? 'is-active' : ''}" data-message-filter="${id}">${label}</button>`).join('')}</div><section class="message-list">${requests.map(r => `<div class="message-item ${read.has(messageKey(r)) ? '' : 'is-unread'}">${r.messageType === 'update' ? updateMessageCard(r) : requestCard(r)}</div>`).join('') || empty('暂无此类消息')}</section>`;
 }
 function openMessages() {
   open('消息', `<div class="messages-dialog">${messagesContent()}</div>`);
@@ -497,7 +727,7 @@ function notificationDetail(id) {
   markMessagesRead([{...n,messageType:'update'}]); render();
   const task = visibleTasks(state.db,user()).find(t => t.id === n.targetId);
   const highlight = (state.db.highlights || []).find(h => h.id === n.targetId);
-  open(n.title, `<div class="request-content">${button('‹ 返回消息','messages-return','','text-button messages-back')}<p>${esc(n.summary)}</p><p class="panel-note">${stamp(n.createdAt)}</p>${task ? button('查看任务','task',task.id,'soft-button') : highlight ? button('查看事项','highlight',highlight.id,'soft-button') : '<p class="panel-note">该内容已移除或当前不在你的查看范围内。</p>'}</div>`);
+  open(n.title, `<div class="request-content">${button('‹ 返回消息','messages-return','','text-button messages-back')}<p>${esc(n.summary)}</p><p class="panel-note">${stamp(n.createdAt)}</p>${task ? button('查看任务','task',task.id,'soft-button') : highlight ? button('查看事项','highlight',highlight.id,'soft-button') : n.kind === 'contract-expiry' ? '<p class="panel-note">请前往 Web 管理端「员工档案」查看 30 天内到期劳动合同并办理续签。</p>' : n.kind === 'membership-expiry' ? (crm.allowed() && n.targetId ? button('查看客户档案','crm-open-customer',n.targetId,'soft-button') : '<p class="panel-note">请使用已授权的手机 App 打开「客户与业务」并筛选 30 天内到期会员跟进续费。</p>') : '<p class="panel-note">该内容已移除或当前不在你的查看范围内。</p>'}</div>`);
   modal.dataset.messages = 'detail';
 }
 
@@ -531,28 +761,15 @@ function dayMarkers(day) {
   }
   return markers;
 }
-const calendarIcon = name => {
-  const paths = {back:'M15 4l-8 8 8 8',mode:'M4 4h16v6H4z M4 14h16v6H4z',search:'M20 20l-5-5 M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0',plus:'M12 3v18 M3 12h18',calendar:'M4 5h16v16H4z M4 9h16 M8 3v4 M16 3v4 M8 13h1 M12 13h1 M16 13h1 M8 17h1 M12 17h1',list:'M8 5h13 M8 12h13 M8 19h13 M3 5h.1 M3 12h.1 M3 19h.1',prev:'M15 5l-7 7 7 7',next:'M9 5l7 7-7 7'};
-  return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name].split(' M').map((d,i)=>`<path d="${i?'M':''}${d}"/>`).join('')}</svg>`;
-};
+const plusIcon = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18"/><path d="M3 12h18"/></svg>';
 const monthName = date => ['一','二','三','四','五','六','七','八','九','十','十一','十二'][date.getMonth()] + '月';
 const WEEKDAY = ['周日','周一','周二','周三','周四','周五','周六'];
-// 「日历 / 任务列表」共用同一个切换控件，两屏保持同一位置与同一外观。
-const viewSwitch = active => `<div class="view-switch" role="tablist" aria-label="视图切换">${[['calendar','日历'],['list','任务列表'],['directory','通讯录']].map(([id,label]) => `<button class="view-switch-item ${active === id ? 'is-active' : ''}" role="tab" aria-selected="${active === id}" data-task-view="${id}">${label}</button>`).join('')}</div>`;
-function calendarDates(mode, selectedDate = state.calendarDate) {
-  const anchor = new Date(`${selectedDate}T12:00:00`);
-  const first = mode === 'month' ? `${selectedDate.slice(0,7)}-01` : selectedDate;
-  const start = dayOffset(-new Date(`${first}T12:00:00`).getDay(), first);
-  const length = mode === 'month' ? Math.ceil((new Date(`${first}T12:00:00`).getDay() + new Date(anchor.getFullYear(),anchor.getMonth()+1,0).getDate()) / 7) * 7 + 7 : 7;
-  return Array.from({length}, (_,i) => dayOffset(i,start));
-}
-function getMonthLabel(day, currentMonth) {
-  const dayMonth = day.slice(0,7);
-  if (dayMonth !== currentMonth && Number(day.slice(8,10)) === 1) {
-    return `${Number(day.slice(5,7))}月`;
-  }
-  return '';
-}
+// 公司页的日历、任务列表、通讯录与客户与业务共用统一顶部导航。
+const crm = createMobileCrm({api,apiBase:API,token:()=>state.token,user,open,refresh:refreshView,notify,button,esc,dateKey});
+const viewSwitch = active => {
+  const items = [['calendar','日历'],['list','任务列表'],['directory','通讯录'],...(crm.allowed()?[['crm','客户与业务']]:[])];
+  return `<div class="view-switch ${items.length === 4 ? 'view-switch--4' : ''}" role="tablist" aria-label="视图切换">${items.map(([id,label]) => `<button class="view-switch-item ${active === id ? 'is-active' : ''}" role="tab" aria-selected="${active === id}" data-task-view="${id}">${label}</button>`).join('')}</div>`;
+};
 function calendarAgenda(tasks, logs, todos = []) {
   const dayTasks = tasks.filter(t => taskOccursOn(t,state.calendarDate)).sort((a,b) => a.dueAt.localeCompare(b.dueAt) || a.id.localeCompare(b.id));
   const dayLogs = logs.filter(l => l.date === state.calendarDate);
@@ -564,16 +781,31 @@ function calendarAgenda(tasks, logs, todos = []) {
   const event = ({task:t,start,end,lane,columns}) => `<div style="${taskColorStyle(t)};--start:${start};--duration:${Math.min(1440-start,Math.max(36,end-start))};--lane:${lane};--columns:${columns}" class="timed-task event--${t.priority} ${t.status === 'done' ? 'event--done' : ''}"><button style="${taskColorStyle(t)}" class="timeline-item event--${t.priority} ${t.status === 'done' ? 'event--done' : ''}" data-start-minute="${start}" data-action="task" data-id="${esc(t.id)}" aria-label="${esc(t.title)} ${time(start)} 至 ${time(end)} ${STATUS[t.status]}"><span class="timeline-copy"><b>${esc(t.title)}</b><small>${time(start)}–${time(end)} · ${STATUS[t.status]}</small><small>${esc(names(t.owners))}</small>${taskStartAt(t).slice(0,10) !== t.dueAt.slice(0,10) ? `<small>跨天 · ${taskPeriodText(t)}</small>` : ''}</span></button></div>`;
   const hours = Array.from({length:24}, (_,hour) => `<div class="calendar-hour" data-hour="${hour}"><span class="hour-label">${String(hour).padStart(2,'0')}:00</span><div class="hour-events">${layout.filter(t => Math.floor(t.start/60) === hour).map(event).join('')}</div></div>`).join('');
   const allDay = dayLogs.length || dayTodos.length ? `<div class="timeline-all-day"><span class="all-day-label">事项与日志</span><div>${dayTodos.map(t=>`<button style="${todoColorStyle(t)}" class="timeline-item event--todo ${t.done?'event--done':''}" data-action="todo-select" data-id="${state.calendarDate}"><span class="timeline-copy"><b>${esc(t.title)}</b><small>每日事项 · ${t.done?'已完成':'待完成'}</small></span></button>`).join('')}${dayLogs.map(l => `<button class="timeline-item event--log" data-action="log" data-id="${esc(l.id)}"><span class="timeline-copy"><b>${esc(l.title)}</b><small>工作日志${isDemoLog(l) ? ' · 演示记录' : ''}</small></span></button>`).join('')}</div></div>` : '';
-  const historyNote = state.calendarDate < dayOffset(-6) && !state.logHistoryLoaded ? `<p class="calendar-history-note" role="status">${state.logLoading ? '正在加载历史日志…' : '历史日志尚未加载完整'} ${state.logError ? button('重试','retry-log-history','','text-button') : ''}</p>` : '';
-  return `<section class="calendar-day-timeline calendar-hour-timeline" aria-label="${state.calendarDate} 任务与日志时间线"><header class="timeline-header"><h2>${date.getFullYear()}年${date.getMonth()+1}月${date.getDate()}日 − ${['周日','周一','周二','周三','周四','周五','周六'][date.getDay()]}</h2><p>${lunarDate(state.calendarDate).full}</p></header>${historyNote}${allDay}${columns > 2 ? '<p class="calendar-history-note">同一时段有多项任务，可左右滑动查看。</p>' : ''}<div class="timeline-list timed-agenda" style="--agenda-width:${columns * 140 + 58}px">${hours}</div></section>`;
+  let historyNote = '';
+  if (state.calendarDate < dayOffset(-6)) {
+    if (state.db?.logSearchApi) {
+      const dates = calendarDates('week', state.calendarDate);
+      const weekKey = `${dates[0]}:${dates.at(-1)}`;
+      const weekLoading = Boolean(state.calendarLogs.loading[weekKey]);
+      const weekError = state.calendarLogs.errors[weekKey];
+      const weekLoaded = Boolean(state.calendarLogs.weeks[weekKey]);
+      if (!weekLoaded) {
+        historyNote = `<p class="calendar-history-note" role="status">${weekLoading ? '正在加载历史日志…' : '历史日志尚未加载完整'} ${weekError ? button('重试','retry-log-history','','text-button') : ''}</p>`;
+      }
+    } else if (!state.logHistoryLoaded) {
+      historyNote = `<p class="calendar-history-note" role="status">${state.logLoading ? '正在加载历史日志…' : '历史日志尚未加载完整'} ${state.logError ? button('重试','retry-log-history','','text-button') : ''}</p>`;
+    }
+  }
+  return `<section class="calendar-day-timeline calendar-hour-timeline" aria-label="${state.calendarDate} 任务与日志时间线"><header class="timeline-header"><h2>${date.getFullYear()}年${date.getMonth()+1}月${date.getDate()}日 − ${WEEKDAY[date.getDay()]}</h2><p>${lunarDate(state.calendarDate).full}</p></header>${historyNote}${allDay}${columns > 2 ? '<p class="calendar-history-note">同一时段有多项任务，可左右滑动查看。</p>' : ''}<div class="timeline-list timed-agenda" style="--agenda-width:${columns * 140 + 58}px">${hours}</div></section>`;
 }
-function calendarMonthRows(tasks, logs, dates, todoDays, selectedDate = state.calendarDate, directory = false) {
+function calendarMonthRows(tasks, dates, selectedDate = state.calendarDate, directory = false) {
   const weeks = [];
   const month = selectedDate.slice(0,7);
+  const layouts = calendarMonthLayout(tasks, dates, month);
   for (let i = 0; i < dates.length; i += 7) {
     const days = dates.slice(i, i + 7);
     if (!days.some(day => day.slice(0,7) === month)) continue;
-    const layout = calendarWeekLayout(tasks, days, month);
+    const layout = layouts[i / 7];
     const items = layout.dates.map(({ day, overflow }, column) => {
       if (day.slice(0,7) !== month) return '';
       return `<div class="month-day-events" data-event-day="${day}" style="grid-column:${column + 1}">${overflow ? `<button class="calendar-more" style="grid-column:${column + 1};grid-row:${layout.laneCount + 1}" data-action="${directory ? 'directory-day' : 'calendar-overflow'}" data-id="${day}" aria-label="查看 ${day} 其余 ${overflow} 项任务">+${overflow}</button>` : ''}</div>`;
@@ -582,11 +814,11 @@ function calendarMonthRows(tasks, logs, dates, todoDays, selectedDate = state.ca
       const continuation = `${taskStartAt(t).slice(0,10) < start ? ' continues-before' : ''}${t.dueAt.slice(0,10) > end ? ' continues-after' : ''}`;
       return `<button class="month-task-span zoom-event${continuation}" style="${taskColorStyle(t)};grid-column:${column + 1} / span ${length};grid-row:${lane + 1}" data-span-start="${start}" data-span-end="${end}" data-lane="${lane}" data-action="task" data-id="${esc(t.id)}" title="${esc(t.title)}" aria-label="${esc(t.title)}，${start} 至 ${end}"><span class="zoom-event-text">${esc(t.title)}</span></button>`;
     }).join('');
-    weeks.push(`<div class="calendar-week-row zoom-level-2${layout.laneCount ? ' has-events' : ''}"><div class="calendar-week-dates">${days.map(day => calendarDateCell(day,false,todoDays,selectedDate,directory)).join('')}</div><div class="month-events-grid">${spans}${items}</div></div>`);
+    weeks.push(`<div class="calendar-week-row zoom-level-2${layout.laneCount ? ' has-events' : ''}"><div class="calendar-week-dates">${days.map(day => calendarDateCell(day,selectedDate,directory)).join('')}</div><div class="month-events-grid">${spans}${items}</div></div>`);
   }
   return weeks.join('');
 }
-function calendarDateCell(day, showMonthLabel = false, todoDays, selectedDate = state.calendarDate, directory = false) {
+function calendarDateCell(day, selectedDate = state.calendarDate, directory = false) {
   const outside = (directory || state.calendarMode === 'month') && day.slice(0,7) !== selectedDate.slice(0,7);
   if (outside) {
     // 非当月日期渲染为空单元格，保持 7 列网格对齐
@@ -595,10 +827,8 @@ function calendarDateCell(day, showMonthLabel = false, todoDays, selectedDate = 
   const markers = dayMarkers(day);
   const restWork = markers.find(m => m.type === 'rest' || m.type === 'work');
   const subLabel = markers.find(m => m.type === 'event' || m.type === 'lunar');
-  const monthLabel = showMonthLabel ? getMonthLabel(day, state.calendarDate.slice(0,7)) : '';
   const isWeekend = [0,6].includes(new Date(`${day}T12:00:00`).getDay());
   return `<article class="calendar-day ${day===dateKey()?'is-today':''} ${day===selectedDate?'is-selected':''} ${isWeekend?'is-weekend':''}">
-    ${monthLabel ? `<div class="month-divider-label">${monthLabel}</div>` : ''}
     <button class="day-date" ${directory ? `data-action="directory-day" data-id="${day}"` : `data-day="${day}"`} aria-pressed="${day===selectedDate}" ${day===dateKey()?'aria-current="date"':''} aria-label="查看 ${day} 日安排">
       <span class="day-number">${Number(day.slice(-2))}</span>
       <small class="day-sub ${restWork ? `day-sub--${restWork.type}` : ''}">
@@ -615,12 +845,25 @@ function calendarSelectedAgenda(tasks, todos = []) {
   const todoBlock = dayTodos.length ? `<div class="agenda-todos"><div class="agenda-todos-head"><b>每日事项</b><span>${doneCount}/${dayTodos.length} 已完成</span></div>${dayTodos.map(t=>`<button style="${todoColorStyle(t)}" class="agenda-todo ${t.done?'is-done':''}" data-action="todo-select" data-id="${state.calendarDate}"><span class="todo-check">${t.done?'✓':''}</span><span>${esc(t.title)}</span></button>`).join('')}</div>` : '';
   return `<section class="calendar-selected-agenda" aria-label="所选日期的任务"><header><div><h2>${shortDate(state.calendarDate)}的任务</h2><p>${list.length} 项安排 · 包含当天持续进行的任务</p></div><button data-mode="week">查看当天安排 ›</button></header>${list.slice(0,3).map(t=>`<button class="calendar-selected-task" style="${taskColorStyle(t)}" data-action="task" data-id="${esc(t.id)}"><span class="selected-task-dot selected-task-dot--${t.priority}"></span><span><b>${esc(t.title)}</b><small>${taskPeriodText(t)}</small><small>${esc(names(t.owners))} · ${STATUS[t.status]}</small></span></button>`).join('')||'<p class="calendar-selected-empty">当天没有任务安排</p>'}${list.length > 3 ? button(`+${list.length-3}`, 'calendar-overflow', state.calendarDate, 'calendar-more') : ''}${todoBlock}</section>`;
 }
+function crmPage() {
+  if (!crm.allowed()) {
+    state.taskView = state.prevTaskView || 'calendar';
+    return calendarPage();
+  }
+  return `<div class="company-panel crm-page"><section class="task-page-head"><div class="task-page-title"><span class="eyebrow">公司 · 客户与业务</span><h1>客户与业务</h1></div></section><div class="task-view-row">${viewSwitch('crm')}</div><div id="crm-root" class="crm-mobile">${crm.markup()}</div></div>`;
+}
 function calendarPage() {
+  if (state.taskView === 'crm') return crmPage();
   if (state.taskView === 'directory') return directoryPage();
-  const tasks = visibleTasks(state.db, user()), logs = visibleLogs(state.db, user());
+  const tasks = currentCalendarTasks();
+  const ownLogs = visibleLogs(state.db, user()).filter(l => l.author === user().id);
+  const weekDates = state.calendarMode === 'week' ? calendarDates('week', state.calendarDate) : [];
+  const weekCachedLogs = state.calendarMode === 'week' && state.db?.logSearchApi
+    ? (state.calendarLogs.weeks[`${weekDates[0]}:${weekDates.at(-1)}`]?.items || []).filter(l => l.author === user().id)
+    : [];
+  const logs = [...new Map([...ownLogs, ...weekCachedLogs].map(l => [l.id, l])).values()];
   // 首页「每日事项」与日历展示同一份数据，日历里也能看到当天事项。
   const todos = state.db.todos || [];
-  const todoDays = new Set(todos.map(t => t.date));
   const date = new Date(`${state.calendarDate}T12:00:00`), month = monthName(date);
   if (state.taskView === 'list') {
     const today = new Date(`${dateKey()}T12:00:00`);
@@ -632,9 +875,9 @@ function calendarPage() {
     : !metadata ? '正在加载日历信息…' : !metadata.published ? `${year} 年暂未获取到已公布的放假、调休安排，将自动检查更新`
     : metadata.syncStatus === 'unavailable' ? '节假日安排同步暂不可用，使用已缓存数据，将自动重试' : '';
   const zoomClass = isMonth ? 'zoom-2' : '';
-  const top = `<header class="ios-calendar-toolbar"><div class="calendar-title-group"><h1 class="ios-month-title"><button data-action="calendar-back" aria-label="选择日期" title="点击选择年份、月份或日期"><span>${month}</span><small>选择日期</small></button></h1><span class="calendar-year">${date.getFullYear()}年</span></div><div class="calendar-head-actions"><button class="calendar-today-button" data-action="today">今天</button><button class="calendar-create-button" data-action="new-task" aria-label="新建任务">${calendarIcon('plus')}</button></div></header><div class="calendar-view-row">${viewSwitch('calendar')}</div>`;
-  const dates = calendarDates(isMonth ? 'month' : 'week');
-  const dateStrip = `<section class="calendar-panel calendar-panel--${isMonth?'month':'week'}" aria-label="${date.getFullYear()}年${date.getMonth()+1}月"><div class="calendar-week">${['日','一','二','三','四','五','六'].map(v=>`<span>${v}</span>`).join('')}</div><div class="calendar-grid" style="--calendar-rows:${dates.length/7}">${isMonth ? calendarMonthRows(tasks,logs,dates,todoDays) : dates.map(day=>calendarDateCell(day,false,todoDays)).join('')}</div></section>`;
+  const top = `<header class="ios-calendar-toolbar"><div class="calendar-title-group"><h1 class="ios-month-title"><button data-action="calendar-back" aria-label="选择日期" title="点击选择年份、月份或日期"><span>${month}</span><small>选择日期</small></button></h1><span class="calendar-year">${date.getFullYear()}年</span></div><div class="calendar-head-actions"><button class="calendar-today-button" data-action="today">今天</button><button class="calendar-create-button" data-action="new-task" aria-label="新建任务">${plusIcon}</button></div></header><div class="calendar-view-row">${viewSwitch('calendar')}</div>`;
+  const dates = calendarDates(isMonth ? 'month' : 'week', state.calendarDate);
+  const dateStrip = `<section class="calendar-panel calendar-panel--${isMonth?'month':'week'}" aria-label="${date.getFullYear()}年${date.getMonth()+1}月"><div class="calendar-week">${['日','一','二','三','四','五','六'].map(v=>`<span>${v}</span>`).join('')}</div><div class="calendar-grid" style="--calendar-rows:${dates.length/7}">${isMonth ? calendarMonthRows(tasks,dates) : dates.map(day=>calendarDateCell(day)).join('')}</div></section>`;
   const weekNavigation = isMonth ? '' : `<div class="calendar-week-navigation" role="group" aria-label="切换周"><button data-action="calendar-week-prev" aria-label="上一周" title="上一周">‹</button><span>${shortDate(dates[0])} — ${shortDate(dates[6])}</span><button data-action="calendar-week-next" aria-label="下一周" title="下一周">›</button></div>`;
   const modes = `<div class="calendar-mode-tabs" role="group" aria-label="日历周期">${[['month','月'],['week','周']].map(([mode,label]) => `<button data-mode="${mode}" aria-pressed="${state.calendarMode === mode}">${label}</button>`).join('')}</div>`;
   return `<section class="ios-calendar ios-calendar--${state.calendarMode} ${zoomClass}">${top}${modes}${metadataNote ? `<p class="calendar-metadata-note" role="status">${metadataNote}</p>` : ''}${isMonth?`<div class="calendar-month-content" id="calendar-scroll-area">${dateStrip}${calendarSelectedAgenda(tasks,todos)}</div>`:weekNavigation+dateStrip+`<div class="calendar-agenda-scroll">${calendarAgenda(tasks,logs,todos)}</div>`}</section>`;
@@ -677,12 +920,17 @@ function directoryPage() {
     return `<div class="company-panel directory-page">${top}<form class="directory-search" data-form="directory-search" role="search"><label class="search-field"><span aria-hidden="true">⌕</span><input type="search" name="query" data-directory-query aria-label="搜索通讯录" placeholder="搜索姓名、部门、岗位或手机号" value="${esc(state.directoryQuery)}"></label><button class="soft-button" type="submit">搜索</button></form><section class="directory-tree" aria-label="公司组织结构"><header><span class="directory-company-mark">P</span><div><h2>公司成员</h2><p>按部门与岗位查看</p></div><span>${filtered.length} 人</span></header>${tree || empty('没有匹配的成员')}</section></div>`;
   }
   const tasks = visibleTasks(state.db,user()).filter(t => t.owners.includes(member.id));
-  const logs = visibleLogs(state.db,user()).filter(l => l.author === member.id).sort((a,b) => b.date.localeCompare(a.date));
-  const canTasks = canSeeUser(user(),member.id) || tasks.length > 0;
+  const result = state.directoryTab === 'logs' ? currentLogSearch() : null;
+  const logs = state.db.logSearchApi ? result?.items || [] : visibleLogs(state.db,user()).filter(l => l.author === member.id).sort((a,b) => b.date.localeCompare(a.date));
+  const canTasks = canSeeUser(user(),member.id);
   const canLogs = canViewLog(user(),member.id);
   const tabs = `<div class="segmented directory-tabs" role="group" aria-label="成员工作信息">${[['tasks','任务清单'],['month','任务月视图'],['logs','工作日志']].map(([id,label]) => `<button data-action="directory-tab" data-id="${id}" class="segment ${state.directoryTab === id ? 'is-active' : ''}" aria-pressed="${state.directoryTab === id}">${label}</button>`).join('')}</div>`;
   let content;
-  if (state.directoryTab === 'logs') content = !canLogs ? empty('该成员日志不在你的查看范围内') : `<div class="directory-log-status">${state.logLoading ? '<p class="panel-note" role="status">正在加载历史日志…</p>' : state.logError ? `<p role="alert">${esc(state.logError)} ${button('重试','directory-retry','','text-button')}</p>` : ''}</div><section class="log-results">${logs.map(logCard).join('') || empty('该成员暂无日志')}</section>`;
+  if (state.directoryTab === 'logs') {
+    const loading = state.db.logSearchApi ? !result || result.loading : state.logLoading;
+    const error = state.db.logSearchApi ? result?.error : state.logError;
+    content = !canLogs ? empty('该成员日志不在你的查看范围内') : `<div class="directory-log-status">${loading ? '<p class="panel-note" role="status">正在加载历史日志…</p>' : error ? `<p role="alert">${esc(error)} ${button('重试','directory-retry','','text-button')}</p>` : ''}</div><section class="log-results">${logs.map(logCard).join('') || (!loading && !error ? empty('该成员暂无日志') : '')}${moreLogsButton(result)}</section>`;
+  }
   else if (!canTasks) content = empty('该成员任务不在你的查看范围内');
   else if (state.directoryTab === 'month') content = directoryMonth(tasks);
   else content = `<div class="directory-task-summary"><b>任务清单</b><span>${tasks.length} 项 · ${tasks.filter(t => t.status !== 'done').length} 项未完成</span></div>${taskListView(tasks)}`;
@@ -693,7 +941,7 @@ function directoryMonth(tasks) {
   const date = state.directoryDate;
   const dates = calendarDates('month',date);
   const list = tasks.filter(t => taskOccursOn(t,date));
-  return `<section class="directory-month ios-calendar ios-calendar--month zoom-2"><header class="directory-month-head"><button class="directory-month-select" data-action="directory-jump" aria-label="选择任务日期"><b>${date.slice(0,4)} 年 ${Number(date.slice(5,7))} 月</b><small>选择日期</small></button><button class="directory-today" data-action="directory-today" title="回到今天，查看当天任务" aria-label="回到今天，查看当天任务"><span>回到今天</span><small>${shortDate(dateKey())}</small></button></header><section class="calendar-panel calendar-panel--month"><div class="calendar-week">${['日','一','二','三','四','五','六'].map(w => `<span>${w}</span>`).join('')}</div><div class="calendar-grid">${calendarMonthRows(tasks,[],dates,new Set(),date,true)}</div></section><section class="directory-day-tasks"><h3>${shortDate(date)} · ${list.length} 项任务</h3>${list.map(taskCard).join('') || '<p class="panel-note">当天没有任务安排</p>'}</section></section>`;
+  return `<section class="directory-month ios-calendar ios-calendar--month zoom-2"><header class="directory-month-head"><button class="directory-month-select" data-action="directory-jump" aria-label="选择任务日期"><b>${date.slice(0,4)} 年 ${Number(date.slice(5,7))} 月</b><small>选择日期</small></button><button class="directory-today" data-action="directory-today" title="回到今天，查看当天任务" aria-label="回到今天，查看当天任务"><span>回到今天</span><small>${shortDate(dateKey())}</small></button></header><section class="calendar-panel calendar-panel--month"><div class="calendar-week">${['日','一','二','三','四','五','六'].map(w => `<span>${w}</span>`).join('')}</div><div class="calendar-grid">${calendarMonthRows(tasks,dates,date,true)}</div></section><section class="directory-day-tasks"><h3>${shortDate(date)} · ${list.length} 项任务</h3>${list.map(taskCard).join('') || '<p class="panel-note">当天没有任务安排</p>'}</section></section>`;
 }
 
 async function directoryAction(name,id) {
@@ -710,8 +958,8 @@ async function directoryAction(name,id) {
 }
 
 function highlightsDetail(kind = 'company', id = '') {
-  const titles = {company:'事件纪',dispatch:'派发任务',personal:'个人事项'};
-  const items = (state.db.highlights || []).filter(h => h.kind === kind && h.enabled !== false && (kind !== 'personal' || h.audience === user().id) && (!id || h.id === id)).sort((a,b) => a.position - b.position);
+  const titles = {company:'事件纪',dispatch:'派发任务'};
+  const items = (state.db.highlights || []).filter(h => h.kind === kind && h.enabled !== false && (!id || h.id === id)).sort((a,b) => a.position - b.position);
   const body = `<div class="highlight-dialog-list">${items.map(h => `<article class="announcement"><span class="announcement-tag">第 ${h.position} 项</span><h3>${esc(h.title)}</h3><p class="log-content">${esc(h.content)}</p>${h.taskId ? button('查看关联任务','task',h.taskId,'soft-button') : ''}</article>`).join('') || '<p class="detail-copy">暂无展示内容</p>'}</div>`;
   open(id ? items[0]?.title || '重要事项' : titles[kind], body);
 }
@@ -720,7 +968,7 @@ const kindLabel = k => ({ create: '创建', edit: '编辑', delete: '删除' }[k
 const requestStatus = {pending:'待审核',approved:'已通过',rejected:'已驳回',withdrawn:'已撤回'};
 
 function requestCard(r) {
-  return `<article class="log-card"><div class="log-card-top"><b>${kindLabel(r.kind)}申请</b><span>${requestStatus[r.status]}</span></div><h3>${esc(r.after?.title || r.before?.title)}</h3><p>申请人 · ${esc(userById(r.proposer)?.name)}<br>${stamp(r.createdAt)}</p>${r.reason ? `<p>备注：${esc(r.reason)}</p>` : ''}${r.reviewers?.length ? `<p class="reviewer-progress">审核通过 ${(r.reviews || []).filter(v => v.approve).length} / ${r.reviewers.length} 人</p>` : ''}${button('查看申请', 'request', r.id, 'soft-button')}</article>`;
+  return `<article class="log-card"><div class="log-card-top"><b>${kindLabel(r.kind)}申请</b><span>${requestStatus[r.status]}</span></div><h3>${esc(r.after?.title || r.before?.title)}</h3><p>申请人 · ${esc(userById(r.proposer)?.name)}<br>${stamp(r.createdAt)}</p>${r.proposeReason ? `<p>申请原因：${esc(r.proposeReason)}</p>` : ''}${r.reason ? `<p>审核备注：${esc(r.reason)}</p>` : ''}${r.reviewers?.length ? `<p class="reviewer-progress">审核通过 ${(r.reviews || []).filter(v => v.approve).length} / ${r.reviewers.length} 人</p>` : ''}${button('查看申请', 'request', r.id, 'soft-button')}</article>`;
 }
 
 function settingsRow(icon, title, detail, action) {
@@ -741,6 +989,7 @@ function minePage() {
       const log = myLogs.find(l => l.date === date);
       return `<button class="journal-day ${log ? 'is-written' : ''}" data-action="${log ? 'edit-log' : 'new-log-date'}" data-id="${esc(log?.id || date)}" aria-label="${['今天','昨天','前天'][i]} ${date} ${log ? '已填写，编辑日志' : '待填写，写日志'}"><span class="journal-label">${['今天','昨天','前天'][i]}</span><strong>${shortDate(date)}</strong><span class="journal-status">${log ? '✓ 已填写' : '＋ 待填写'}</span><small>${log ? '编辑记录' : i ? '补写日志' : '记录今天'}</small></button>`;
     }).join('')}</div>`, '<span class="section-caption">点击填写或编辑</span>') +
+    panel('业务参与',`<div class="settings-list">${settingsRow('◇','我的业务参与','按年度或日期回顾本人负责与参与的业务','crm-participation')}</div>`) +
     panel('账号与安全', `<div class="settings-list">${settingsRow('◎', '个人资料', '查看账号、部门与岗位信息', 'profile-details')}${settingsRow('◇', '修改密码', '定期更新密码，保护工作账号', 'password-form')}</div>`) +
     panel('帮助与关于', `<div class="settings-list">${settingsRow('?', '使用帮助', '日志补写规则与常见问题', 'help')}${settingsRow('P', '关于潘多拉', `当前版本 ${APP_VERSION}`, 'about')}</div>`) +
     button('退出登录', 'confirm-logout', '', 'danger-button mine-logout') + '<p class="mine-footer">潘多拉 · 让工作有记录</p></div>';
@@ -755,13 +1004,13 @@ function passwordForm() {
 }
 
 function helpDialog() {
-  open('使用帮助', `<div class="help-content"><section><h3>哪几天的日志可以补写？</h3><p>支持今天、昨天和前天，每人每天一篇。点击“写日志”或“我的”页面中的日期即可填写；已填写的日期可以继续编辑。</p></section><section><h3>更早的日志还能查看吗？</h3><p>可以。在日志页切换“近7天”“近30天”或“全部”，也可以搜索标题和正文。超过三天的日志只读，修改前的版本会保留。</p></section><section><h3>日志的可见范围是怎样的？</h3><p>员工只能看到自己的日志；团队长可以查看本部门员工和自己的日志；部门负责人可以查看本部门成员的日志；创始人和管理员可以查看全部日志。</p></section><section><h3>任务如何创建与审核？</h3><p>在视图页点击“新建任务”。普通成员可申请创建本人任务，管理角色可选择管理范围内的负责人。进入“消息”中的“待我审核”，管理员或创始人可审核他人的申请。</p></section><section><h3>任务进展和完成如何处理？</h3><p>负责人在任务详情里记录进展或标记完成。任务的创建、编辑和删除需审核，记录进展与完成任务直接生效。</p></section><section><h3>账号资料有误或忘记密码怎么办？</h3><p>请联系公司管理员核对账号信息。记得原密码时，可在“账号与安全”中修改密码。</p></section></div>`);
+  open('使用帮助', `<div class="help-content"><section><h3>哪几天的日志可以补写？</h3><p>支持今天、昨天和前天，每人每天一篇。点击“写日志”或“我的”页面中的日期即可填写；已填写的日期可以继续编辑。</p></section><section><h3>更早的日志还能查看吗？</h3><p>可以。在日志页切换“近7天”“近30天”或“全部”，也可以搜索标题和正文。超过三天的日志只读，修改前的版本会保留。</p></section><section><h3>日志的可见范围是怎样的？</h3><p>员工只能看到自己的日志；团队长可以查看本部门员工和自己的日志；部门负责人可以查看本部门成员的日志；创始人和管理员可以查看全部日志。</p></section><section><h3>任务如何创建与审核？</h3><p>在视图页点击“新建任务”。普通成员可申请创建本人任务，管理角色可选择管理范围内的负责人。新建任务由系统指定唯一直属上级审核。编辑和删除任务可指定审核人。收到申请的成员可在“消息”的“待我审核”中处理。</p></section><section><h3>任务进展和完成如何处理？</h3><p>负责人在任务详情里记录进展或标记完成。任务的创建、编辑和删除需审核，记录进展与完成任务直接生效。</p></section><section><h3>账号资料有误或忘记密码怎么办？</h3><p>请联系公司管理员核对账号信息。记得原密码时，可在“账号与安全”中修改密码。</p></section></div>`);
 }
 
 // ============ 路由渲染 ============
 function render(preservePosition = false) {
   deferredRender = false;
-  const selectors = ['.calendar-month-content','.calendar-agenda-scroll','.tile-scroll','.main-content'];
+  const selectors = ['.calendar-month-content','.calendar-agenda-scroll','.tile-scroll','.todo-grid-scroll','.main-content'];
   const positions = preservePosition ? selectors.flatMap(selector => [...root.querySelectorAll(selector)].map((el,index) => ({selector,index,top:el.scrollTop,left:el.scrollLeft}))) : [];
   const windowPosition = [window.scrollX,window.scrollY];
   // 「公司」下分日历与任务列表两个视图，两屏共用同一套外壳，切换时不跳版。
@@ -780,13 +1029,24 @@ function render(preservePosition = false) {
     return;
   }
   if (state.route === 'calendar' && state.taskView === 'calendar') {
-    const years = new Set([state.calendarDate.slice(0,4), ...(state.calendarMode === 'month' ? [] : calendarDates('week').map(day=>day.slice(0,4)))]);
+    const years = new Set([state.calendarDate.slice(0,4), ...(state.calendarMode === 'month' ? [] : calendarDates('week', state.calendarDate).map(day=>day.slice(0,4)))]);
     for (const year of years) void loadCalendarMetadata(year);
-    if (state.calendarMode === 'week' && state.calendarDate < dayOffset(-6) && !state.logHistoryLoaded && !state.logLoading && !state.logError) queueMicrotask(loadLogHistory);
+    if (state.calendarMode === 'week' && state.calendarDate < dayOffset(-6)) {
+      if (state.db?.logSearchApi) {
+        const dates = calendarDates('week', state.calendarDate);
+        const weekKey = `${dates[0]}:${dates.at(-1)}`;
+        if (!state.calendarLogs.weeks[weekKey] && !state.calendarLogs.loading[weekKey] && !state.calendarLogs.errors[weekKey]) {
+          queueMicrotask(() => loadCalendarWeekLogs());
+        }
+      } else if (!state.logHistoryLoaded && !state.logLoading && !state.logError) {
+        queueMicrotask(loadLogHistory);
+      }
+    }
   }
   const nav = [['dashboard','首页','⌂'],['logs','日志','✎'],['calendar','公司','▦'],['mine','我的','◯']];
   const pages = { dashboard, logs: logsPage, calendar: calendarPage, mine: minePage };
   root.innerHTML = `<div class="app-shell"><aside class="sidebar"><div class="brand"><span class="brand-mark">P</span><strong>潘多拉</strong></div><nav class="nav" aria-label="主导航">${nav.map(([route,label,icon]) => `<button class="nav-item ${state.route === route ? 'is-active' : ''}" data-route="${route}"><span class="nav-glyph">${icon}</span><span>${label}</span></button>`).join('')}</nav></aside><main class="main-content"><header class="topbar"><div class="mobile-brand"><span class="brand-mark">P</span><b>潘多拉</b></div><span class="version-label">工作台</span><button class="user-menu" data-route="mine" aria-label="进入我的页面">${person(user())}<span>›</span></button></header><div class="page-wrap ${state.route === 'dashboard' ? 'page-wrap--dashboard' : ''}">${pages[state.route]()}</div></main></div>`;
+  if (state.route === 'calendar' && state.taskView === 'crm') crm.mount(root.querySelector('#crm-root'));
   if (!preservePosition && state.calendarMode === 'week') {
     const scroll = root.querySelector('.calendar-agenda-scroll');
     const entries = [...root.querySelectorAll('[data-start-minute]')];
@@ -802,20 +1062,31 @@ function render(preservePosition = false) {
     const el = root.querySelectorAll(position.selector)[position.index];
     if (el) { el.scrollTop = position.top; el.scrollLeft = position.left; }
   }
+  if (!preservePosition) scrollTodoSelection();
   if (preservePosition) window.scrollTo(...windowPosition);
 }
 
 // ============ 详情弹窗 ============
-function taskDetail(id) {
+async function taskDetail(id) {
+  const token = state.token;
   const t = visibleTasks(state.db, user()).find(t => t.id === id);
   if (!t) return notify('没有查看这项任务的权限', true);
+  if (state.db.taskVersion || !Array.isArray(t.history)) {
+    try {
+      const detail = await api(`/tasks/${encodeURIComponent(id)}`);
+      const current = state.token === token && visibleTasks(state.db, user()).find(task => task.id === id);
+      if (!current || (detail.revision ?? 0) < (current.revision ?? 0)) return;
+      Object.assign(t, current, detail);
+    } catch (error) { return notify(error.message, true); }
+  }
   const pending = state.db.requests.some(r => r.taskId === id && r.status === 'pending');
   const tag = taskTag(t);
   const tagRow = `<div class="detail-tag"><span>任务标签</span><span class="task-tag ${tag ? '' : 'task-tag--empty'}" style="${tag ? taskColorStyle(t) : `background:${LONG_TERM_COLOR};color:${LONG_TERM_FG}`}">${esc(tag ? tag.name : '长期任务 · 未设置标签')}</span></div>`;
   open(t.title, `<div class="detail-status">${statusPill(t.status)}${priorityPill(t.priority)}</div>${tagRow}<p class="detail-copy log-content">${esc(t.detail)}</p><div class="detail-owner"><b>负责人 · ${esc(names(t.owners))}</b><small>开始 · ${dueText(taskStartAt(t))}</small><small>结束 · ${dueText(t.dueAt)}</small><small>创建 · ${stamp(t.createdAt)}（精确到分钟）</small></div>` +
     (canWorkOnTask(user(), t) && t.status !== 'done' ? `<form class="modal-form" data-form="note" data-id="${esc(id)}"><label>记录进展<textarea name="note" maxlength="1000" rows="3" placeholder="今天完成了什么，还有什么待处理？" required></textarea></label><button class="soft-button" type="submit">保存进展</button></form>` : '') +
-    (`<div class="detail-actions">${button((state.db.pins?.[user().id] || []).includes(id) ? '取消重点' : '关注为重点','pin',id)}${canWorkOnTask(user(),t) && t.status !== 'done' ? button('标记完成','complete',id,'primary-button') : ''}${canManageTask(user(),t) && !pending ? button('申请编辑','edit-task',id) + button('申请删除','delete-task',id) : ''}${pending ? '<span class="done-message">有变更等待审核，当前内容仍有效</span>' : ''}</div>`) +
+    (`<div class="detail-actions">${button((state.db.pins?.[user().id] || []).includes(id) ? '取消重点' : '关注为重点','pin',id)}${canWorkOnTask(user(),t) && t.status !== 'done' ? button('标记完成','complete',id,'primary-button') : ''}${!pending ? (canManageTask(user(),t) ? button('申请编辑','edit-task',id) : '') + (canDeleteTask(user(),t) ? button('申请删除','delete-task',id) : '') : ''}${pending ? '<span class="done-message">有变更等待审核，当前内容仍有效</span>' : ''}</div>`) +
     `<div class="detail-history"><div class="section-label">执行与审核记录</div>${[...t.history].reverse().map(h => `<div class="history-item"><span></span><p class="log-content">${esc(h.text)}<small>${esc(userById(h.actor)?.name)} · ${stamp(h.at)}</small></p></div>`).join('')}</div>`);
+  modal.dataset.task = id;
 }
 
 function reviewerCandidates() {
@@ -885,11 +1156,22 @@ document.addEventListener('click',event => {
   picker.querySelector('[data-reviewer-query]').focus({preventScroll:true});
 });
 
+function updateDirectReviewerNote(form) {
+  if (!form) return;
+  const candidates = state.db?.directReviewers || [];
+  let message = '暂无直属上级，请联系管理员检查组织设置。';
+  if (candidates.length === 1) message = `提交后由直属上级 ${candidates[0].name} 审核。`;
+  if (candidates.length > 1) message = '有多位直属上级候选人，请联系管理员确认唯一审核人。';
+  const note = form.querySelector('[data-direct-reviewer]');
+  if (note.textContent !== message) note.textContent = message;
+  form.querySelector('[type="submit"]').disabled = candidates.length !== 1 || Boolean(form.dataset.submitting);
+}
+
 async function taskForm(id = '') {
-  if (id && !isManager(user())) return notify('只有负责人可以申请编辑任务', true);
+  const t = id ? visibleTasks(state.db,user()).find(t => t.id === id) : null;
+  if (id && !canManageTask(user(),t)) return notify('没有修改这项任务的权限', true);
   try { const tags = await api('/tags'); if (Array.isArray(tags)) state.db.tags = tags; }
   catch (error) { return notify(error.message,true); }
-  const t = id ? state.db.tasks.find(t => t.id === id) : null;
   const allowed = state.db.allowedAssignees?.length ? state.db.allowedAssignees : [user()];
   const owners = t?.owners || [user().id];
   const defaultDate = state.route === 'calendar' && state.taskView === 'calendar' ? state.calendarDate : dayOffset(1);
@@ -897,7 +1179,8 @@ async function taskForm(id = '') {
     ? `<fieldset class="assignee-field"><legend>负责人（可多选）</legend>${allowed.map(u => `<label class="check-option"><input type="checkbox" name="owners" value="${esc(u.id)}" ${owners.includes(u.id) ? 'checked' : ''}>${esc(u.name)} · ${esc(u.roleName || u.role)}</label>`).join('')}</fieldset>`
     : `<input type="hidden" name="owners" value="${esc(user().id)}"><p class="task-assignee-self">负责人 · ${esc(user().name)}</p>`;
   const tagField = tagChoices('tagId', t?.tagId);
-  open(t ? '申请编辑任务' : '创建任务申请', `<form class="modal-form" data-form="task" data-id="${esc(id)}"><label>任务名称<input name="title" value="${esc(t?.title || '')}" maxlength="80" required></label>${ownerField}${tagField}<label>开始时间<input type="datetime-local" name="startAt" value="${t ? taskStartAt(t) : `${defaultDate}T09:00`}" step="60" required></label><label>结束时间<input type="datetime-local" name="dueAt" value="${t?.dueAt || `${defaultDate}T18:30`}" step="60" required></label><label>优先级<select name="priority">${Object.entries(PRIORITY).map(([priority,label]) => `<option value="${priority}" ${t?.priority === priority ? 'selected' : ''}>${label}</option>`).join('')}</select></label><label>任务说明<textarea name="detail" maxlength="2000" rows="4">${esc(t?.detail || '')}</textarea></label>${reviewerPicker()}<p class="panel-note">创建申请通过后，任务会出现在相关负责人的视图中。</p><div class="modal-actions"><button class="primary-button" type="submit">${t ? '提交修改申请' : '提交创建申请'}</button></div></form>`);
+  open(t ? '申请编辑任务' : '创建任务申请', `<form class="modal-form" data-form="task" data-id="${esc(id)}"><label>任务名称<input name="title" value="${esc(t?.title || '')}" maxlength="80" required></label>${ownerField}${tagField}<label>开始时间<input type="datetime-local" name="startAt" value="${t ? taskStartAt(t) : `${defaultDate}T09:00`}" step="60" required></label><label>结束时间<input type="datetime-local" name="dueAt" value="${t?.dueAt || `${defaultDate}T18:30`}" step="60" required></label><label>优先级<select name="priority">${Object.entries(PRIORITY).map(([priority,label]) => `<option value="${priority}" ${t?.priority === priority ? 'selected' : ''}>${label}</option>`).join('')}</select></label><label>任务说明<textarea name="detail" maxlength="2000" rows="4">${esc(t?.detail || '')}</textarea></label>${t ? `<label>申请原因（选填）<textarea name="proposeReason" maxlength="500" rows="2" placeholder="说明本次修改背景或原因，便于审核人判断"></textarea></label>${reviewerPicker()}` : '<p class="panel-note" data-direct-reviewer role="status"></p>'}<div class="modal-actions"><button class="primary-button" type="submit">${t ? '提交修改申请' : '提交创建申请'}</button></div></form>`);
+  if (!t) updateDirectReviewerNote(modal.querySelector('[data-form="task"]'));
 }
 
 function tagEditor(id = '') {
@@ -937,15 +1220,20 @@ function chooseLogDate() {
   }).join('')}</div><p class="date-choice-tip">仅支持今天、昨天和前天，每天一篇</p>`);
 }
 
-function logForm(id = '', selectedDate = '') {
-  const l = id ? state.db.logs.find(v => v.id === id) : null;
+async function logForm(id = '', selectedDate = '') {
+  const l = id ? await findFullLog(id) : null;
+  if (id && !l) return;
   if (l && !canEditLog(user(), l)) return notify('只能编辑本人最近三天的日志', true);
   const logDate = l?.date || selectedDate || dateKey();
   const dateField = `<label>日志日期<input type="date" name="date" value="${logDate}" readonly></label>`;
   const sections = logSections(l?.content || '');
   const todos = (state.db.todos || []).filter(t => t.date === logDate);
-  const reference = `<section class="log-todo-reference"><header><b>当天事项</b><span>${todos.length} 项</span></header>${todos.length ? `<ul>${todos.map(t => `<li style="${todoColorStyle(t)}"><span>${t.done ? '✓' : '○'}</span><b>${esc(t.title)}</b><small>${t.done ? '已完成' : '待完成'}</small></li>`).join('')}</ul>${button('带入今日完成','log-insert-todos','','text-button')}` : '<p class="panel-note">这一天还没有记录事项，可直接填写日志。</p>'}</section>`;
-  open(l ? `编辑${shortDate(l.date)}日志` : '写工作日志', `<form class="modal-form" data-form="log" data-id="${esc(l?.id || '')}">${dateField}${reference}<p class="form-tip">每人每天一篇，可补写或编辑最近三天 · 日报模板</p><label>今日完成<textarea name="content" maxlength="2800" rows="5" placeholder="记录完成的工作、结果和进展" required>${esc(sections.content)}</textarea></label><label>下一步计划<textarea name="plan" maxlength="2800" rows="3" placeholder="接下来准备推进什么？">${esc(sections.plan)}</textarea></label><label>问题与协助<textarea name="issues" maxlength="2800" rows="3" placeholder="有哪些阻塞，需要谁提供什么帮助？">${esc(sections.issues)}</textarea></label><p class="panel-note">三个部分合计最多 3000 字，含段落标题。</p><details><summary>自定义标题（可选）</summary><label>标题<input name="title" value="${esc(l?.title || '')}" maxlength="80" placeholder="不填则自动使用日志日期"></label></details><div class="modal-actions"><button class="primary-button" type="submit">保存日志</button></div></form>`);
+  const myTasks = visibleTasks(state.db, user()).filter(t => t.owners.includes(user().id) || (l?.taskId && t.id === l.taskId));
+  const tags = state.db.tags || [];
+  const taskOptions = `<label>关联任务<select name="taskId"><option value="">不关联任务</option>${myTasks.map(t => `<option value="${esc(t.id)}" ${l?.taskId === t.id ? 'selected' : ''}>${esc(t.title)}</option>`).join('')}</select></label>`;
+  const tagOptions = `<label>日志标签<select name="tagId"><option value="">不选标签</option>${tags.map(tag => `<option value="${esc(tag.id)}" ${l?.tagId === tag.id ? 'selected' : ''}>${esc(tag.name)}</option>`).join('')}</select></label>`;
+  const reference = `<section class="log-todo-reference"><header><b>当天事项</b><span>${todos.length} 项</span></header>${todos.length ? `<ul>${todos.map(t => `<li style="${todoColorStyle(t)}"><span>${t.done ? '✓' : '○'}</span><b>${esc(t.title)}</b><small>${t.done ? '已完成' : '待完成'}</small></li>`).join('')}</ul>${button('带入当日事项','log-insert-todos','','text-button')}` : '<p class="panel-note">这一天还没有记录事项，可直接填写日志。</p>'}</section>`;
+  open(l ? `编辑${shortDate(l.date)}日志` : '写工作日志', `<form class="modal-form" data-form="log" data-id="${esc(l?.id || '')}">${dateField}${reference}<p class="form-tip">每人每天一篇，可补写或编辑最近三天 · 日报模板</p><label>今日完成<textarea name="content" maxlength="2800" rows="5" placeholder="记录完成的工作、结果和进展" required>${esc(sections.content)}</textarea></label><label>下一步计划<textarea name="plan" maxlength="2800" rows="3" placeholder="接下来准备推进什么？">${esc(sections.plan)}</textarea></label><label>问题与协助<textarea name="issues" maxlength="2800" rows="3" placeholder="有哪些阻塞，需要谁提供什么帮助？">${esc(sections.issues)}</textarea></label><p class="panel-note">三个部分合计最多 3000 字，含段落标题。</p><details><summary>自定义标题、关联任务与标签（可选）</summary><label>标题<input name="title" value="${esc(l?.title || '')}" maxlength="80" placeholder="不填则自动使用日志日期"></label>${taskOptions}${tagOptions}</details><div class="modal-actions"><button class="primary-button" type="submit">保存日志</button></div></form>`);
 }
 
 async function loadLogComments(id) {
@@ -980,9 +1268,20 @@ function refreshLogComments(id) {
   if (list) list.innerHTML = logCommentsHtml(entry,id);
 }
 
+async function findFullLog(id) {
+  if (!state.db.logSearchApi) return visibleLogs(state.db,user()).find(log => log.id === id);
+  const token = state.token;
+  try {
+    const data = await api('/logs/' + encodeURIComponent(id));
+    if (state.token === token) return data;
+  } catch (error) {
+    if (state.token === token) notify(error.message,true);
+  }
+}
+
 async function logDetail(id) {
-  const l = visibleLogs(state.db,user()).find(v => v.id === id);
-  if (!l) return notify('无权查看日志',true);
+  const l = await findFullLog(id);
+  if (!l) return;
   const linked = l.taskId ? visibleTasks(state.db,user()).find(t => t.id === l.taskId) : null;
   const linkedBlock = linked ? `<div class="log-linked-task">${button(`关联任务 · ${esc(linked.title)}`, 'task', linked.id, 'soft-button')}</div>` : '';
   const canComment = canViewLog(user(), l.author) && l.author !== user().id;
@@ -996,7 +1295,8 @@ async function logDetail(id) {
   const commentForm = canComment ?
     `<form class="modal-form comment-form" data-form="log-comment" data-id="${esc(id)}"><label>发表评论<textarea name="content" maxlength="1000" rows="3" placeholder="对这篇日志的评论或批示…"></textarea></label><div class="modal-actions"><button class="primary-button" type="submit">发表评论</button></div></form>` :
     '<p class="panel-note">不能评论自己的日志，等待上级批示</p>';
-  open(l.title, `<p class="detail-copy">${esc(userById(l.author)?.name)} · ${l.date}</p><p class="detail-copy log-content">${esc(l.content)}</p>${linkedBlock}<div class="detail-actions">${canEditLog(user(),l) ? button('编辑这篇日志','edit-log',id,'primary-button') : '<span class="done-message">仅可修改本人最近三天的日志</span>'}</div><div class="detail-history"><h3>修改记录（${l.versions?.length || 0}）</h3>${[...(l.versions || [])].reverse().map((v,i) => `<details class="version-item"><summary>历史版本 ${(l.versions?.length || 0)-i} · ${stamp(v.at)}</summary><b>${esc(v.title)}</b><p class="log-content">${esc(v.content)}</p></details>`).join('') || '<p class="panel-note">尚无修改记录</p>'}</div><div class="detail-history"><h3 data-comment-count>评论${entry?.status === 'ready' ? `（${comments.length}）` : ''}</h3><div data-log-comments>${commentsHtml}</div>${commentForm}</div>`);
+  const versions = [...(l.versions || [])].sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+  open(l.title, `<p class="detail-copy">${esc(userById(l.author)?.name)} · ${l.date}</p>${l.tagId ? tagBadge(l) : ''}<div class="detail-copy">${reportContent(l.content)}</div>${linkedBlock}<div class="detail-actions">${canEditLog(user(),l) ? button('编辑这篇日志','edit-log',id,'primary-button') : '<span class="done-message">仅可修改本人最近三天的日志</span>'}</div><div class="detail-history"><h3>修改记录（${versions.length}）</h3>${versions.map((v,i) => `<details class="version-item"><summary>历史版本 ${versions.length - i} · ${stamp(v.at)}</summary><b>${esc(v.title)}</b>${reportContent(v.content)}</details>`).join('') || '<p class="panel-note">尚无修改记录</p>'}</div><div class="detail-history"><h3 data-comment-count>评论${entry?.status === 'ready' ? `（${comments.length}）` : ''}</h3><div data-log-comments>${commentsHtml}</div>${commentForm}</div>`);
   modal.dataset.log = id;
 }
 
@@ -1037,7 +1337,9 @@ function requestDetail(id) {
     resolution = `<p class="detail-copy">${message}</p>`;
   }
   const withdraw = canWithdraw ? `<form data-form="withdraw-request" data-id="${esc(id)}"><div class="modal-actions"><button class="ghost-button" type="submit">撤回申请</button></div></form>` : '';
-  open(`${kindLabel(r.kind)}任务申请`, `<div class="request-content">${r.before ? '<h4>原内容</h4>'+view(r.before) : ''}<h4>${r.kind === 'delete' ? '变更结果' : '申请内容'}</h4>${r.kind === 'delete' ? '<p>审核通过后归档删除，历史记录仍保留。</p>' : view(r.after)}<p class="panel-note">申请人：${esc(userById(r.proposer)?.name)} · ${stamp(r.createdAt)}</p>${r.reason ? `<p>备注：${esc(r.reason)}</p>` : ''}</div>${reviewProgress(r)}${resolution}${withdraw}`);
+  const hasReviewDock = r.status === 'pending' && canReviewRequest(user(), r);
+  open(`${kindLabel(r.kind)}任务申请`, `<div class="request-dialog-scroll"><div class="request-content">${r.before ? '<h4>原内容</h4>'+view(r.before) : ''}<h4>${r.kind === 'delete' ? '变更结果' : '申请内容'}</h4>${r.kind === 'delete' ? '<p>审核通过后归档删除，历史记录仍保留。</p>' : view(r.after)}<p class="panel-note">申请人：${esc(userById(r.proposer)?.name)} · ${stamp(r.createdAt)}</p>${r.proposeReason ? `<p class="log-content"><b>申请原因：</b>${esc(r.proposeReason)}</p>` : ''}${r.reason ? `<p class="log-content"><b>${r.status === 'withdrawn' ? '撤回说明' : '审核备注'}：</b>${esc(r.reason)}</p>` : ''}</div>${reviewProgress(r)}${hasReviewDock ? '' : resolution}${withdraw}</div>${hasReviewDock ? `<div class="request-review-dock">${resolution}</div>` : ''}`);
+  modal.classList.toggle('request-dialog--review', hasReviewDock);
   if (fromMessages) {
     modal.dataset.messages = 'request';
     modal.querySelector('.request-content').insertAdjacentHTML('beforebegin', button('‹ 返回消息', 'messages-return', '', 'text-button messages-back'));
@@ -1045,8 +1347,26 @@ function requestDetail(id) {
 }
 
 // ============ 操作分发 ============
-async function action(name,id) {
-  if (name === 'todo-jump') return pickDate({value:state.todoDate,title:'选择事项日期',onSelect(value){state.todoDate=value;render(true);}});
+async function action(name, id, trigger = null) {
+  if (name === 'crm-open') {
+    if (!crm.allowed()) return;
+    if (state.taskView !== 'crm') state.prevTaskView = state.taskView;
+    state.route = 'calendar';
+    state.taskView = 'crm';
+    render();
+    return crm.enter();
+  }
+  if (name === 'crm-open-business' || name === 'crm-open-customer') {
+    if (!crm.allowed()) return notify('请在已授权的手机 App 中打开客户与业务', true);
+    close();
+    if (state.taskView !== 'crm') state.prevTaskView = state.taskView;
+    state.route = 'calendar';
+    state.taskView = 'crm';
+    render();
+    return crm.action(name === 'crm-open-business' ? 'business' : 'customer', id);
+  }
+  if (name.startsWith('crm-')) return crm.action(name.slice(4),id);
+  if (name === 'todo-jump') return pickDate({value:state.todoDate,title:'选择事项日期',onSelect(value){state.todoDate=value;render(true);scrollTodoSelection();}});
   if (name === 'todo-color') return todoColorForm(id);
   if (name === 'log-insert-todos') return insertLogTodos();
   if (name.startsWith('directory-')) return directoryAction(name,id);
@@ -1066,7 +1386,7 @@ async function action(name,id) {
   if (name === 'tag-cancel') { const editor = modal.querySelector('.tag-editor'); if (editor) { editor.hidden = true; editor.innerHTML = ''; } return; }
   if (name === 'calendar-overflow') {
     state.calendarDate = id;
-    const tasks = visibleTasks(state.db,user()).filter(t => taskOccursOn(t,id));
+    const tasks = currentCalendarTasks().filter(t => taskOccursOn(t,id));
     return open(`${shortDate(id)} · ${tasks.length} 项任务`, `<div class="overflow-task-list">${tasks.map(t => `<button class="overflow-task" data-action="task" data-id="${esc(t.id)}">${tagBadge(t)}<b>${esc(t.title)}</b><small>${taskPeriodText(t)} · ${STATUS[t.status]}</small></button>`).join('')}</div>`);
   }
   if (name === 'todo-reschedule') {
@@ -1074,22 +1394,20 @@ async function action(name,id) {
     if (todo) open('事项改期', `<form class="modal-form" data-form="todo-move" data-id="${esc(id)}"><p>${esc(todo.title)}</p><label>移动到日期<input type="date" name="date" min="${dateKey()}" value="${todo.date < dateKey() ? dateKey() : todo.date}" required></label><button type="submit" class="primary-button">确认改期</button></form>`);
     return;
   }
-  if (name === 'calendar-modes') return open('日历视图', `<div class="calendar-mode-menu">${[['month','月视图','查看整月工作安排'],['week','周视图','选择本周日期，查看当天工作安排']].map(([mode,title,detail])=>`<button data-mode="${mode}" aria-pressed="${state.calendarMode===mode}"><b>${title}</b><small>${detail}</small><span>${state.calendarMode===mode?'✓':''}</span></button>`).join('')}</div>`);
   if (name === 'calendar-week-prev' || name === 'calendar-week-next') {
     state.calendarDate = shiftCalendar(state.calendarDate,'week',name === 'calendar-week-prev' ? -1 : 1);
-    render(); return;
+    render(); await loadCalendarTasks(); return;
   }
-  if (name === 'calendar-back') return pickDate({value:state.calendarDate,title:'选择日历日期',onSelect(value){state.calendarDate=value;render();}});
-  if (name === 'calendar-search') {state.taskView='list';render();root.querySelector('[aria-label="搜索任务"]')?.focus();return;}
+  if (name === 'calendar-back') return pickDate({value:state.calendarDate,title:'选择日历日期',onSelect(value){state.calendarDate=value;render();void loadCalendarTasks();}});
   if (name === 'all-tasks') {state.route='calendar';state.taskView='list';state.filter='unfinished';state.taskQuery='';state.taskPriority='';render();window.scrollTo(0,0);return;}
-  if (name === 'todo-calendar') { state.todoMode = state.todoMode === 'month' ? 'week' : 'month'; render(true); return; }
+  if (name === 'todo-calendar') { state.todoMode = state.todoMode === 'month' ? 'week' : 'month'; render(true); scrollTodoSelection(); return; }
   if (name === 'todo-overflow') return openTodoDay(id);
-  if (name === 'todo-today') { state.todoDate = dateKey(); render(true); return; }
-  if (name === 'todo-select') { state.todoDate = id; if (state.route !== 'dashboard') state.route = 'dashboard'; render(true); return; }
+  if (name === 'todo-today') { state.todoDate = dateKey(); render(true); scrollTodoSelection(); return; }
+  if (name === 'todo-select') { state.todoDate = id; if (state.route !== 'dashboard') state.route = 'dashboard'; render(true); scrollTodoSelection(); return; }
   if (name === 'todo-month-prev') return shiftTodoMonth(-1);
   if (name === 'todo-month-next') return shiftTodoMonth(1);
-  if (name === 'todo-toggle') return todoAction(`/todos/${id}/toggle`, '事项状态已更新');
-  if (name === 'todo-delete') return todoAction(`/todos/${id}`, '事项已删除', 'DELETE');
+  if (name === 'todo-toggle') return todoAction(`/todos/${id}/toggle`, '事项状态已更新', 'POST', trigger);
+  if (name === 'todo-delete') return todoAction(`/todos/${id}`, '事项已删除', 'DELETE', trigger);
   if (name === 'task' || name === 'task-row') return taskDetail(id);
   if (name === 'new-task' || name === 'edit-task') return taskForm(id);
   if (name === 'new-log') return chooseLogDate();
@@ -1098,15 +1416,11 @@ async function action(name,id) {
   if (name === 'log') return logDetail(id);
   if (name === 'request') { const r = visibleRequests(state.db,user()).find(r => r.id === id); if (r) markMessagesRead([r]); render(); return requestDetail(id); }
   if (name === 'company-highlights') return highlightsDetail();
-  if (name === 'dispatch-highlights') return highlightsDetail('dispatch');
-  if (name === 'personal-highlights') return highlightsDetail('personal');
   if (name === 'highlight') {
     const item = (state.db.highlights || []).find(h => h.id === id);
     if (item) return highlightsDetail(item.kind, id);
     return;
   }
-  if (name === 'company-tasks' || name === 'personal-focus') { state.route='calendar'; state.taskView='list'; state.filter=name === 'personal-focus' ? 'focus' : 'all'; close(); render(); return; }
-  if (name === 'personal-logs') { state.route='logs'; close(); render(); return; }
   if (name === 'profile-details') return profileDetails();
   if (name === 'change-avatar') return document.querySelector('#avatar-file')?.click();
   if (name === 'clear-task-search') { setTaskFilters({query:'',priority:'',filter:'all'}); render(); return; }
@@ -1115,18 +1429,31 @@ async function action(name,id) {
   if (name === 'about') return open('关于潘多拉', `<div class="about-content"><span class="brand-mark">P</span><h3>潘多拉</h3><p>智能掌上工作系统</p><span class="about-version">版本 ${APP_VERSION}</span><p class="help-note">让任务有进展，让工作有记录。</p></div>`);
   if (name === 'confirm-logout') return open('退出登录', `<p class="detail-copy">确认退出当前账号？再次使用时需要登录。</p><div class="detail-actions confirm-actions">${button('取消','cancel-dialog')}${button('确认退出','logout','','primary-button')}</div>`);
   if (name === 'cancel-dialog') return close();
-  if (name === 'logout') return logout();
-  if (name === 'clear-log-filters') { resetLogFilters(); render(); return; }
-  if (name === 'retry-log-history') return loadLogHistory();
+  if (name === 'logout') return logoutOnDevice();
+  if (name === 'clear-log-filters') { resetLogFilters(); render(); if (state.db.logSearchApi) await searchLogs(); return; }
+  if (name === 'retry-log-history' || name === 'directory-retry') {
+    if (name === 'retry-log-history' && state.route === 'calendar' && state.taskView === 'calendar' && state.calendarMode === 'week' && state.db?.logSearchApi) {
+      return loadCalendarWeekLogs(true);
+    }
+    return loadLogHistory();
+  }
+  if (name === 'more-logs') return searchLogs(true);
   if (name === 'retry-log-comments') { const loading = loadLogComments(id); refreshLogComments(id); return loading; }
-  if (name === 'route-tasks') { state.route = 'calendar'; state.taskView = 'list'; render(); window.scrollTo(0,0); return; }
-  if (name === 'pin') return save(async () => { await api(`/tasks/${id}/pin`, { method: 'POST' }); },'个人重点已更新');
+  if (name === 'pin') return runExclusive(`pin:${id}`, trigger, async () => {
+    const keepTask = modal.open && modal.dataset.task === id;
+    const ok = await save(async () => { await api(`/tasks/${id}/pin`, { method: 'POST' }); }, '个人重点已更新', { keepOpen: keepTask });
+    if (ok && keepTask && modal.open && modal.dataset.task === id) await taskDetail(id);
+  });
   if (name === 'complete') return open('确认完成任务', `<p class="detail-copy">此操作会将整项任务标记完成，其他负责人也会看到已完成状态，无需审核。</p><div class="detail-actions confirm-actions">${button('确认完成','confirm-complete',id,'primary-button')}${button('返回任务','task',id)}</div>`);
-  if (name === 'confirm-complete') return save(async () => { await api(`/tasks/${id}/complete`, { method: 'POST' }); },'任务已完成，无需审核');
-  if (name === 'delete-task') return open('申请删除任务', `<form class="modal-form" data-form="task-delete" data-id="${esc(id)}"><p class="panel-note">审核通过前任务继续有效。通过后任务归档，操作记录保留。</p>${reviewerPicker()}<div class="modal-actions"><button type="submit" class="primary-button" data-action="confirm-delete" data-id="${esc(id)}">提交删除申请</button>${button('返回任务','task',id)}</div></form>`);
-  if (name === 'prev' || name === 'next') state.calendarDate = shiftCalendar(state.calendarDate,state.calendarMode,name === 'prev' ? -1 : 1);
+  if (name === 'confirm-complete') return runExclusive(`complete:${id}`, trigger, () => save(async () => { await api(`/tasks/${id}/complete`, { method: 'POST' }); },'任务已完成，无需审核'));
+  if (name === 'delete-task') {
+    const task = visibleTasks(state.db,user()).find(t => t.id === id);
+    if (!canDeleteTask(user(),task)) return notify('只有任务负责人或管理员、创始人可以申请删除任务',true);
+    return open('申请删除任务', `<form class="modal-form" data-form="task-delete" data-id="${esc(id)}"><p class="panel-note">审核通过前任务继续有效。通过后任务归档，操作记录保留。</p><label>申请原因（选填）<textarea name="proposeReason" maxlength="500" rows="2" placeholder="说明申请删除原因，便于审核人判断"></textarea></label>${reviewerPicker()}<div class="modal-actions"><button type="submit" class="primary-button" data-action="confirm-delete" data-id="${esc(id)}">提交删除申请</button>${button('返回任务','task',id)}</div></form>`);
+  }
   if (name === 'today') state.calendarDate = dateKey();
   render();
+  await loadCalendarTasks();
 }
 
 // ============ 事件绑定 ============
@@ -1255,23 +1582,44 @@ document.addEventListener('click', async e => {
   if (el.dataset.messageFilter) { state.messageFilter = el.dataset.messageFilter; openMessages(); return; }
   if (el.hasAttribute('data-close')) return close();
   if (el.dataset.route) {
+    if (state.route === 'calendar' && state.taskView === 'crm' && el.dataset.route !== 'calendar') crm.dismiss();
     state.route = el.dataset.route;
+    if (state.route === 'calendar' && state.taskView === 'crm' && !crm.allowed()) state.taskView = state.prevTaskView || 'calendar';
     render(); window.scrollTo(0,0);
     if (state.route === 'calendar' && state.taskView === 'directory') void loadDirectory();
+    if (state.route === 'calendar' && state.taskView === 'calendar') void loadCalendarTasks();
+    if (state.route === 'calendar' && state.taskView === 'crm') void crm.enter();
+    if (state.route === 'logs' && state.db.logSearchApi) void searchLogs();
     return;
   }
   if (el.dataset.filter) { setTaskFilters({filter:el.dataset.filter}); render(); return; }
-  if (el.dataset.mode) { state.calendarMode=el.dataset.mode; close(); render(); return; }
-  if (el.dataset.taskView) { state.taskView=el.dataset.taskView; render(); if (state.taskView === 'directory') void loadDirectory(); return; }
-  if (el.dataset.day) { state.calendarDate=el.dataset.day; render(); return; }
+  if (el.dataset.mode) { state.calendarMode=el.dataset.mode; close(); render(); void loadCalendarTasks(); return; }
+  if (el.dataset.taskView) {
+    const nextView = el.dataset.taskView;
+    if (nextView === 'crm') {
+      if (!crm.allowed()) return;
+      if (state.taskView !== 'crm') state.prevTaskView = state.taskView;
+      state.taskView = 'crm';
+      render();
+      void crm.enter();
+      return;
+    }
+    if (state.taskView === 'crm') crm.dismiss();
+    state.taskView = nextView;
+    render();
+    if (state.taskView === 'directory') void loadDirectory();
+    if (state.taskView === 'calendar') void loadCalendarTasks();
+    return;
+  }
+  if (el.dataset.day) { state.calendarDate=el.dataset.day; render(); void loadCalendarTasks(); return; }
   if (el.dataset.logRange) {
     state.logRange = el.dataset.logRange;
     state.logFrom = ''; state.logTo = '';
     render();
-    if (state.logRange !== '7') await loadLogHistory();
+    if (state.db.logSearchApi || state.logRange !== '7') await loadLogHistory();
     return;
   }
-  if (el.dataset.action) action(el.dataset.action,el.dataset.id);
+  if (el.dataset.action) action(el.dataset.action, el.dataset.id, el);
 });
 
 function readAvatarFile(file) {
@@ -1318,6 +1666,10 @@ function updateLogSearch(event) {
   if (event.isComposing || !event.target.matches('[data-form="log-filter"] [name="query"]')) return;
   state.logQuery = event.target.value;
   renderLogResults();
+  if (state.db.logSearchApi) {
+    clearTimeout(logSearchTimer);
+    logSearchTimer = setTimeout(() => { if (state.route === 'logs' && state.db?.logSearchApi) void searchLogs(); }, 250);
+  }
 }
 document.addEventListener('input', updateLogSearch);
 document.addEventListener('compositionend', updateLogSearch);
@@ -1336,7 +1688,7 @@ document.addEventListener('change', async e => {
   if (e.target.matches('[data-log-select]')) {
     const form = e.target.closest('form');
     readLogFilters(form); render();
-    if (state.logRange !== '7') await loadLogHistory();
+    if (state.db.logSearchApi || state.logRange !== '7') await loadLogHistory();
     return;
   }
   if (e.target.matches('[data-task-select]')) {
@@ -1353,6 +1705,7 @@ document.addEventListener('change', async e => {
     state.calendarMode = 'week';
     state.taskView = 'calendar';
     render();
+    await loadCalendarTasks();
     return;
   }
   if (e.target.id !== 'avatar-file' || !e.target.files?.[0]) return;
@@ -1368,12 +1721,13 @@ document.addEventListener('change', async e => {
 document.addEventListener('submit', async e => {
   e.preventDefault(); const form=e.target, fd=new FormData(form), v=Object.fromEntries(fd.entries()), id=form.dataset.id;
   if (form.dataset.form === 'directory-search') { state.directoryQuery=v.query || ''; render(true); return; }
-  if (form.dataset.form === 'log-filter') { readLogFilters(form); render(); if (state.logRange !== '7') await loadLogHistory(); return; }
+  if (form.dataset.form === 'log-filter') { readLogFilters(form); render(); if (state.db.logSearchApi || state.logRange !== '7') await loadLogHistory(); return; }
   if (form.dataset.form === 'task-filter') { setTaskFilters({query:v.query || '',priority:v.priority || ''}); render(); return; }
   if (form.dataset.form === 'login') {
     try {
       const r = await api('/auth/login', { method: 'POST', body: JSON.stringify({ identifier: v.identifier, password: v.password }) });
       state.token = r.token; localStorage.setItem('pandora.token', r.token);
+      if (r.logoutToken) localStorage.setItem(logoutKey,r.logoutToken);
       await loadWorkspace(); close(); render(); notify(`欢迎，${state.user.name}`);
     } catch (err) { notify(err.message, true); }
     return;
@@ -1407,18 +1761,30 @@ document.addEventListener('submit', async e => {
     return;
   }
   if (['task','task-delete'].includes(form.dataset.form)) {
-    const reviewers = fd.getAll('reviewers');
-    if (!reviewers.length) { form.querySelector('[data-reviewer-query]').focus(); return notify('请选择至少一位审核人',true); }
     v.owners=fd.getAll('owners'); delete v.reviewers;
+    const proposeReason = (v.proposeReason || '').trim();
+    delete v.proposeReason;
     const deleting = form.dataset.form === 'task-delete';
-    return submitOnce(form, () => save(async () => { await api('/tasks/requests', { method: 'POST', body: JSON.stringify({ kind: deleting ? 'delete' : id ? 'edit' : 'create', taskId: id || undefined, values: deleting ? undefined : v, reviewers }) }); }, deleting ? '删除申请已提交' : id ? '任务修改申请已提交' : '任务创建申请已提交'));
+    if (!deleting && !id && state.db.directReviewers?.length !== 1) return updateDirectReviewerNote(form);
+    const reviewers = fd.getAll('reviewers');
+    if ((deleting || id) && !reviewers.length) { form.querySelector('[data-reviewer-query]').focus(); return notify('请选择至少一位审核人',true); }
+    return submitOnce(form, () => save(() => submitWrite(form,'/tasks/requests',{
+      kind: deleting ? 'delete' : id ? 'edit' : 'create', taskId:id || undefined, values:deleting ? undefined : v,
+      ...(proposeReason ? {proposeReason} : {}),
+      ...(deleting || id ? {reviewers} : {})
+    }), deleting ? '删除申请已提交' : id ? '任务修改申请已提交' : '任务创建申请已提交'));
   }
-  if (form.dataset.form === 'note') await save(async () => { await api(`/tasks/${id}/progress`, { method: 'POST', body: JSON.stringify({ text: v.note }) }); },'工作进展已保存');
+  if (form.dataset.form === 'note') return submitOnce(form, async () => {
+    const keepTask = modal.open && modal.dataset.task === id;
+    const ok = await save(() => submitWrite(form,`/tasks/${encodeURIComponent(id)}/progress`,{text:v.note}),'工作进展已保存',{keepOpen:keepTask});
+    if (ok && keepTask && modal.open && modal.dataset.task === id) await taskDetail(id);
+  });
   if (form.dataset.form === 'log') {
     if (!v.content?.trim()) return notify('请填写今日完成的工作', true);
     v.content = composeLogSections(v);
     if (v.content.length > 3000) return notify('日志内容合计不能超过 3000 字', true);
-    await save(async () => { await api('/logs', { method: 'POST', body: JSON.stringify({ logId: id || undefined, values: v }) }); },`${shortDate(v.date)}日志已保存`);
+    return submitOnce(form, () => save(
+      () => submitWrite(form,'/logs',{logId:id || undefined,values:v}),`${shortDate(v.date)}日志已保存`));
   }
   if (form.dataset.form === 'todo-color') {
     return submitOnce(form, async () => {
@@ -1432,22 +1798,42 @@ document.addEventListener('submit', async e => {
   if (form.dataset.form === 'todo') {
     const title = v.title?.trim();
     if (!title) { notify('请填写事项内容', true); return; }
-    try {
-      await api('/todos', { method: 'POST', body: JSON.stringify({ date: form.dataset.date, title, color: unusedTodoColor(new Set(todoDayColors(form.dataset.date).values())) }) });
-      await loadWorkspace(); state.todoDate = form.dataset.date; deferredTodoDate = ''; render(); refreshTodoDialog(); notify('事项已添加');
-    } catch (err) { notify(err.message, true); }
-    return;
+    return submitOnce(form, async () => {
+      const token = state.token;
+      const date = form.dataset.date;
+      const previous = pendingWrites.get(form);
+      const previousTodo = previous && JSON.parse(previous.body);
+      const color = previousTodo?.date === date && previousTodo.title === title
+        ? previousTodo.color : unusedTodoColor(new Set(todoDayColors(date).values()));
+      try { await submitWrite(form,'/todos',{date,title,color}); }
+      catch (error) {
+        if (state.token === token) notify(error.status === 0 || error.status >= 500 ? '暂时无法确认事项是否已添加，请重试此操作' : error.message,true);
+        return;
+      }
+      if (state.token !== token) return;
+      form.reset();
+      notify('事项已添加');
+      await refreshAfterWrite('事项已添加', () => {
+        state.todoDate = date; deferredTodoDate = ''; render(); refreshTodoDialog();
+      });
+    });
   }
   if (form.dataset.form === 'log-comment') {
-    try {
-      const content = v.content?.trim();
-      if (!content) throw new Error('评论内容不能为空');
-      await api(`/logs/${id}/comments`, { method: 'POST', body: JSON.stringify({ content }) });
-      // Fetch fresh comments on the next open.
-      delete state.logComments[id];
-      close(); notify('评论已发表');
-    } catch (err) { notify(err.message, true); }
-    return;
+    const content = v.content?.trim();
+    if (!content) { notify('评论内容不能为空', true); return; }
+    return submitOnce(form, async () => {
+      const token = state.token;
+      try {
+        await submitWrite(form, `/logs/${encodeURIComponent(id)}/comments`, { content });
+        if (state.token !== token) return;
+        form.reset();
+        delete state.logComments[id];
+        notify('评论已发表');
+        await loadLogComments(id);
+      } catch (err) {
+        if (state.token === token) notify(err.status === 0 || err.status >= 500 ? '暂时无法确认评论是否已发表，请重试' : err.message, true);
+      }
+    });
   }
   if (form.dataset.form === 'review') return submitOnce(form, () => save(async () => { await api(`/tasks/requests/${id}/review`, { method: 'POST', body: JSON.stringify({ approve: e.submitter.value === 'approve', reason: v.reason }) }); },'审核意见已保存，请在申请中查看最新进度'));
   if (form.dataset.form === 'withdraw-request') {
@@ -1458,19 +1844,45 @@ document.addEventListener('submit', async e => {
 modal.addEventListener('cancel', e => {
   if (['request','detail'].includes(modal.dataset.messages)) { e.preventDefault(); openMessages(); }
 });
-window.pandoraBack = () => { if (closeDatePicker()) return true; if (modal.open) { if (['request','detail'].includes(modal.dataset.messages)) openMessages(); else close(); return true; } if (state.route === 'calendar' && state.taskView === 'directory' && state.directoryMember) { state.directoryMember=''; render(); return true; } if (state.route !== 'dashboard') { state.route='dashboard'; render(); return true; } return false; };
+window.pandoraBack = () => {
+  if (closeDatePicker()) return true;
+  if (modal.open) {
+    if (['request','detail'].includes(modal.dataset.messages)) openMessages();
+    else close();
+    return true;
+  }
+  if (state.route === 'calendar' && state.taskView === 'crm') {
+    if (crm.back()) return true;
+    crm.dismiss();
+    state.taskView = state.prevTaskView || 'calendar';
+    render();
+    return true;
+  }
+  if (state.route === 'calendar' && state.taskView === 'directory' && state.directoryMember) {
+    state.directoryMember = '';
+    render();
+    return true;
+  }
+  if (state.route !== 'dashboard') {
+    state.route = 'dashboard';
+    render();
+    return true;
+  }
+  return false;
+};
 let refreshingWorkspace = false;
 async function refreshWorkspace() {
   checkSystemDate();
   if (refreshingWorkspace || document.hidden || !state.token || !state.db) return;
   if (state.route === 'calendar' && state.taskView === 'calendar') {
-    const years = new Set([state.calendarDate.slice(0,4), ...(state.calendarMode === 'month' ? [] : calendarDates('week').map(day=>day.slice(0,4)))]);
+    const years = new Set([state.calendarDate.slice(0,4), ...(state.calendarMode === 'month' ? [] : calendarDates('week', state.calendarDate).map(day=>day.slice(0,4)))]);
     for (const year of years) void loadCalendarMetadata(year);
   }
   refreshingWorkspace = true;
   const tagsBefore = JSON.stringify(state.db.tags);
   try {
     await loadWorkspace();
+    await loadCalendarTasks(true);
     if (state.route === 'calendar' && state.taskView === 'directory') void loadDirectory();
     // Keep form drafts and the reader's place while receiving updates.
     refreshView();
@@ -1488,6 +1900,8 @@ document.addEventListener('visibilitychange',refreshWorkspace);
 window.addEventListener('focus',refreshWorkspace);
 window.addEventListener('pageshow',refreshWorkspace);
 window.addEventListener('online',refreshWorkspace);
+window.addEventListener('online',revokePendingSessions);
+void revokePendingSessions();
 root.addEventListener('focusout', () => { if (deferredRender) queueMicrotask(refreshView); });
 modal.addEventListener('close', () => {
   if (modal.open || dragContext) return;

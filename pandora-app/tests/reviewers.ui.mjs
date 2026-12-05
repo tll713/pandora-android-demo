@@ -1,12 +1,13 @@
 import {selectPickerYear} from './date-picker-helpers.mjs';
 import assert from 'node:assert/strict';
 import {mkdir} from 'node:fs/promises';
-import {USERS,userById,seedDatabase,visibleTasks,visibleRequests,allowedAssignees,allowedReviewers,requestTaskChange,reviewTaskChange} from '../src/domain.js';
+import {USERS,userById,visibleTasks,visibleRequests} from '../src/domain.js';
+import {createFixtureWorkspace,allowedAssignees,allowedReviewers,requestTaskChange,reviewTaskChange} from './task-api-fixture.mjs';
 import {chromium,browserChannel} from '../../scripts/browser-test.mjs';
 
 USERS.push({id:'other',name:'李审核',role:'ADMIN',roleName:'管理员',department:'运营中心'},
   {id:'disabled',name:'已停用',role:'ADMIN',department:'运营中心',enabled:false});
-const now = new Date('2026-11-13T12:00:00+08:00'), db = seedDatabase(now);
+const now = new Date('2026-11-13T12:00:00+08:00'), db = createFixtureWorkspace(now);
 let actor = userById('manager');
 const errors = [], sent = [];
 const browser = await chromium.launch({channel:browserChannel,headless:true});
@@ -46,7 +47,7 @@ async function login(id) {
 async function openRequest(id) { await action('messages-open'); await action('request',id); }
 try {
   await page.goto(process.env.PANDORA_URL || 'http://127.0.0.1:5173'); await login('manager');
-  await go('calendar'); await action('new-task');
+  await go('calendar'); await page.locator('[data-task-view=list]').click(); await action('task','t1'); await action('edit-task','t1');
   await page.locator('[name=title]').fill('多级审核人选择验收');
   assert.equal(await page.locator('[data-reviewer-department]').count(),4);
   assert.equal(await page.locator('[data-reviewer-department]').first().getAttribute('data-reviewer-department'),'管理中心');
@@ -57,7 +58,7 @@ try {
   await page.locator('[data-reviewer-query]').fill('');
   assert.equal(await page.locator('[data-reviewer-role]').count(),0,'positions open only after choosing a department');
   assert.equal(await page.locator('[data-reviewer-person]').count(),0,'people open only after choosing a position');
-  await page.getByRole('button',{name:'提交创建申请',exact:true}).click();
+  await page.getByRole('button',{name:'提交修改申请',exact:true}).click();
   assert.equal(sent.length,0,'at least one explicit reviewer is required');
   const query = page.locator('[data-reviewer-query]');
   await page.locator('[data-reviewer-department="产品设计部"]').click();
@@ -120,7 +121,7 @@ try {
   await page.setViewportSize({width:390,height:844});
   await page.locator('.reviewer-picker').scrollIntoViewIfNeeded();
   await page.screenshot({path:'output/playwright/reviewer-tree.png'});
-  await page.getByRole('button',{name:'提交创建申请',exact:true}).click(); await closed();
+  await page.getByRole('button',{name:'提交修改申请',exact:true}).click(); await closed();
   assert.deepEqual([...sent[0].reviewers].sort(),['chen','lin']);
   assert.equal(Object.hasOwn(sent[0].values,'reviewers'),false);
   const request = db.requests[0];
@@ -134,7 +135,7 @@ try {
   await page.locator('[name=reason]').fill('资料齐全');
   await page.getByRole('button',{name:'审核通过',exact:true}).click();
   await page.locator('.messages-dialog').waitFor();
-  assert.equal(request.status,'pending'); assert.equal(db.tasks.some(t => t.id === request.taskId),false);
+  assert.equal(request.status,'pending'); assert.equal(db.tasks.find(t => t.id === request.taskId).title,'原始任务');
   await page.locator('[data-message-filter=all]').click();
   await action('request',request.id);
   assert.equal(await page.locator('[data-form=review]').count(),0);
@@ -143,9 +144,9 @@ try {
   await login('chen'); await openRequest(request.id);
   await page.getByRole('button',{name:'审核通过',exact:true}).click();
   await page.locator('.messages-dialog').waitFor();
-  assert.equal(request.status,'approved'); assert.equal(db.tasks.some(t => t.id === request.taskId),true);
+  assert.equal(request.status,'approved'); assert.equal(db.tasks.find(t => t.id === request.taskId).title,'多级审核人选择验收');
 
-  const blocked = requestTaskChange(db,userById('manager'),'create',request.after,null,now,['lin','chen']);
+  const blocked = requestTaskChange(db,userById('manager'),'edit',{...request.after,title:'审核人停用流程'},request.taskId,now,['lin','chen']);
   reviewTaskChange(db,userById('lin'),blocked.id,true,'资料齐全',now);
   userById('chen').enabled = false;
   await login('other'); await openRequest(blocked.id);

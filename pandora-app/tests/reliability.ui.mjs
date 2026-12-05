@@ -28,10 +28,13 @@ const history={id:'old',author:'admin',date:'2026-11-01',title:'历史日报',co
 const tasks=[{id:'one',title:'发布甲',detail:'核对版本',owners:['admin'],creator:'admin',status:'doing',priority:'medium',startAt:'2026-11-13T09:00',dueAt:'2026-11-13T18:00',history:[]},
   {id:'two',title:'设计乙',detail:'补充说明',owners:['lin','admin'],creator:'admin',status:'todo',priority:'low',startAt:'2026-11-13T09:00',dueAt:'2026-11-13T18:00',history:[]}];
 const db={allowedReviewers:[{id:"reviewer",name:"审核人",department:"管理中心",role:"FOUNDER",roleName:"创始人"}],members,allowedAssignees:members,tasks,tags:[],todos:[],logs:[recent,{...recent,id:'personal',author:'admin'}],requests:[],highlights:[],notifications:[],pins:{}};
-let holdWorkspace=false,workspaceReply,historyReply,commentReply,submitReply,historyCalls=0,submissions=0;
+let holdWorkspace=false,workspaceReply,historyReply,commentReply,submitReply,calendarReply,historyCalls=0,submissions=0;
+let failWorkspace=false;
+const submissionKeys=[];
 await page.route('**/api/**',async route=>{
   const req=route.request(),url=new URL(req.url()),send=(json,status=200)=>route.fulfill({json,status});
   if(url.pathname.endsWith('/workspace')) {
+    if(failWorkspace) return send({error:'测试刷新失败'},503);
     const snapshot=structuredClone({user:members[0],db});
     if(holdWorkspace) {holdWorkspace=false;workspaceReply=()=>send(snapshot);return;}
     return send(snapshot);
@@ -39,7 +42,13 @@ await page.route('**/api/**',async route=>{
   if(url.pathname.endsWith('/logs/history')) {historyCalls++;historyReply=()=>send([history]);return;}
   if(url.pathname.endsWith('/logs/recent/comments')) {commentReply=(status=200)=>send(status===200?[]:{error:'加载失败'},status);return;}
   if(url.pathname.endsWith('/tasks/requests')&&req.method()==='POST') {
+    submissionKeys.push(req.headers()['idempotency-key']);
     submissions++;submitReply=(status=200)=>send(status===200?{id:'request'}:{error:'请重试'},status);return;
+  }
+  if(url.pathname.endsWith('/calendar/tasks')) {
+    const old=structuredClone(db.tasks);
+    calendarReply=()=>send(old);
+    return;
   }
   if(url.pathname.endsWith('/directory')) return send(members);
   if(url.pathname.endsWith('/tags')) return send([]);
@@ -72,7 +81,7 @@ try {
   // Also cover the reverse completion order.
   await page.reload();await page.locator('.dashboard-page').waitFor();await go('logs');
   await page.locator('[data-log-range=all]').click();await until(()=>historyReply);
-  const refreshed=page.waitForResponse(response=>response.url().endsWith('/workspace'));
+  const refreshed=page.waitForResponse(response=>new URL(response.url()).pathname.endsWith('/workspace'));
   await page.evaluate(()=>window.dispatchEvent(new Event('online')));
   await refreshed;
   await historyReply();await page.getByRole('button',{name:'历史日报',exact:true}).waitFor();historyReply=null;
@@ -114,6 +123,21 @@ try {
   await page.locator('[data-action=new-task]').click();
   await page.locator('[data-form=task] [name=title]').fill('防止重复申请');
   await page.locator('[data-form=task] [name=owners]').first().check();
+  const submitTask=page.locator('[data-form=task] [type=submit]');
+  const reviewerNote=page.locator('[data-direct-reviewer]');
+  await reviewerNote.getByText(/暂无直属上级/).waitFor();
+  assert.equal(await submitTask.isDisabled(),true);
+  db.directReviewers=[{id:'first',name:'第一位上级'},{id:'second',name:'第二位上级'}];
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')));
+  await reviewerNote.getByText(/多位直属上级/).waitFor();
+  assert.equal(await submitTask.isDisabled(),true);
+  assert.equal(submissions,0);
+  db.directReviewers=[db.directReviewers[0]];
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')));
+  await reviewerNote.getByText(/第一位上级/).waitFor();
+  assert.equal(await submitTask.isEnabled(),true);
+  assert.equal(await page.locator('[data-form=task] [name=title]').inputValue(),'防止重复申请');
+  checks.push('无直属上级及多位直属上级时停用提交，恢复唯一审核人时保留草稿');
   await page.locator('[data-form=task]').evaluate(form=>{form.requestSubmit();form.requestSubmit();});
   await until(()=>submitReply);
   assert.equal(submissions,1);
@@ -123,8 +147,35 @@ try {
   assert.equal(await page.locator('[data-form=task] [name=title]').inputValue(),'防止重复申请');
   await page.locator('[data-form=task] [type=submit]').click();await until(()=>submitReply);
   assert.equal(submissions,2,'a failed request can be retried');
+  assert.match(submissionKeys[0],/^[a-f0-9]{32}$/);
+  assert.equal(submissionKeys[0],submissionKeys[1]);
+  failWorkspace=true;
   await submitReply();await page.locator('#modal').waitFor({state:'hidden'});
+  await page.getByText('创建申请已提交，列表暂未刷新',{exact:false}).waitFor();
+  failWorkspace=false;
+  await page.getByRole('button',{name:'重试刷新',exact:true}).click();
+  assert.equal(submissions,2);
   checks.push('双击及重复提交事件仅发送一次申请；失败后保留草稿并恢复重试');
+  checks.push('保存成功后刷新失败时独立重试，不重复提交');
+
+  await go('dashboard');
+  db.calendarRangeApi=true;
+  const sync=page.waitForResponse(response=>new URL(response.url()).pathname.endsWith('/workspace'));
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')));
+  await sync;
+  await go('calendar');
+  await page.locator('[data-task-view=calendar]').click();
+  await until(()=>calendarReply);
+  const oldCalendar=calendarReply;
+  db.tasks=[tasks[1]];
+  const newer=page.waitForResponse(response=>new URL(response.url()).pathname.endsWith('/workspace'));
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')));
+  await newer;
+  await go('dashboard');
+  await page.getByText('发布甲',{exact:true}).waitFor({state:'hidden'});
+  await oldCalendar();
+  assert.equal(await page.getByText('发布甲',{exact:true}).count(),0);
+  checks.push('归档任务从首页移除，迟到的旧日历响应不会恢复它');
   assert.deepEqual(errors,[]);
   console.log(JSON.stringify({passed:checks},null,2));
 } finally {

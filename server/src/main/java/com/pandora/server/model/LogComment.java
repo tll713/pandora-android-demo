@@ -7,9 +7,10 @@ import java.time.LocalDateTime;
 @Table(name = "log_comments")
 public class LogComment {
     @Id
+    @Column(length = 60)
     private String id;
 
-    @Column(name = "log_id", nullable = false, length = 40)
+    @Column(name = "log_id", nullable = false, length = 60)
     private String logId;
 
     @Column(name = "author_id", nullable = false, length = 40)

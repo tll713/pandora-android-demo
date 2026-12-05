@@ -1,5 +1,8 @@
 package com.pandora.server.config;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.pandora.server.crm.CrmAppRequestFilter;
+import com.pandora.server.crm.CrmAppSessions;
 import com.pandora.server.service.AuthService;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.FilterChain;
@@ -37,22 +40,31 @@ public class SecurityConfig {
     @Value("${pandora.security.require-https:true}")
     private boolean requireHttps;
 
+    @Value("${pandora.security.allowed-origins:}")
+    private String extraAllowedOrigins;
+
     @Bean
     public PasswordEncoder passwordEncoder() {
         return new BCryptPasswordEncoder();
     }
 
     @Bean
-    public SecurityFilterChain filterChain(HttpSecurity http, JwtFilter jwtFilter) throws Exception {
+    public SecurityFilterChain filterChain(HttpSecurity http, JwtFilter jwtFilter, CrmAppSessions crmSessions, ObjectMapper json) throws Exception {
         http.csrf(AbstractHttpConfigurer::disable)
                 .cors(c -> c.configurationSource(corsConfigurationSource()))
                 .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
-                        .requestMatchers(HttpMethod.POST, "/api/auth/login", "/api/auth/register").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/api/auth/login", "/api/auth/register", "/api/auth/logout").permitAll()
+                        .requestMatchers("/api/app/crm/**").authenticated()
+                        .requestMatchers(HttpMethod.GET, "/api/admin/crm/customers").hasAnyRole("ADMIN", "FOUNDER", "SHAREHOLDER")
+                        .requestMatchers(HttpMethod.GET, "/api/crm/customers", "/api/crm/business").authenticated()
+                        .requestMatchers(HttpMethod.POST, "/api/crm/store/import-excel").hasAnyRole("ADMIN", "FOUNDER")
+                        .requestMatchers("/api/crm/customers/**", "/api/admin/crm/customers/**", "/api/crm/business/**",
+                                "/api/crm/store/import").denyAll()
                         .requestMatchers("/api/admin/**").hasAnyRole("ADMIN", "FOUNDER")
-                        .requestMatchers("/", "/index.html", "/style.css", "/app.js", "/favicon.svg", "/src/**", "/assets/**").permitAll()
+                        .requestMatchers("/", "/index.html", "/style.css", "/app.js", "/crm.js", "/favicon.svg", "/src/**", "/assets/**").permitAll()
                         .anyRequest().authenticated()
                 )
                 .exceptionHandling(e -> e
@@ -64,21 +76,36 @@ public class SecurityConfig {
                         .accessDeniedHandler((req, res, ex) -> {
                             res.setStatus(403);
                             res.setContentType("application/json;charset=UTF-8");
-                            res.getWriter().write("{\"error\":\"仅管理员和创始人可访问管理后台\"}");
+                            String uri = req.getRequestURI();
+                            boolean deniedCrm = uri != null && (uri.startsWith("/api/crm/customers/")
+                                    || uri.startsWith("/api/admin/crm/customers/")
+                                    || uri.startsWith("/api/crm/business/")
+                                    || uri.equals("/api/crm/store/import"));
+                            res.getWriter().write(deniedCrm
+                                    ? "{\"error\":\"该接口已禁用，请使用摘要接口或手机 App 访问\"}"
+                                    : "{\"error\":\"仅管理员和创始人可访问管理后台\"}");
                         }))
-                .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);
+                .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class)
+                .addFilterAfter(new CrmAppRequestFilter(crmSessions, json), UsernamePasswordAuthenticationFilter.class);
         if (requireHttps) http.requiresChannel(channel -> channel.anyRequest().requiresSecure());
         return http.build();
     }
 
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
-        // 允许 App 浏览器预览（Vite 5173）与 Android WebView 本地资源源跨域访问 API
+        // 允许 App 浏览器预览（Vite 5173）与 Android WebView 本地资源源跨域访问 API，支持配置额外开发/部署来源
         CorsConfiguration config = new CorsConfiguration();
-        config.setAllowedOrigins(List.of(
+        var origins = new java.util.ArrayList<>(List.of(
                 "http://localhost:5173", "http://127.0.0.1:5173",
                 "http://localhost:8080", "http://127.0.0.1:8080",
                 "https://appassets.androidplatform.net"));
+        if (extraAllowedOrigins != null && !extraAllowedOrigins.isBlank()) {
+            for (String origin : extraAllowedOrigins.split(",")) {
+                String trimmed = origin.trim();
+                if (!trimmed.isEmpty() && !origins.contains(trimmed)) origins.add(trimmed);
+            }
+        }
+        config.setAllowedOrigins(origins);
         config.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS"));
         config.setAllowedHeaders(List.of("*"));
         config.setAllowCredentials(true);

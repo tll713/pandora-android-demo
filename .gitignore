@@ -7,6 +7,7 @@ node_modules/
 *.keystore
 *.jks
 *.pem
+!/server/src/main/resources/android-attestation-roots.pem
 *.key
 __pycache__/
 .DS_Store

@@ -12,6 +12,15 @@ import java.util.List;
 import java.util.Optional;
 
 public interface WorkLogRepository extends JpaRepository<WorkLog, String> {
+    @Query("""
+            SELECT l FROM WorkLog l WHERE l.authorId = :author AND (:start IS NULL OR l.date >= :start)
+                AND l.date <= :end AND (:keyword = '' OR LOWER(CONCAT(l.title, ' ', l.content))
+                    LIKE CONCAT('%', :keyword, '%') ESCAPE '!')
+            ORDER BY l.date DESC, l.updatedAt DESC, l.id DESC
+            """)
+    org.springframework.data.domain.Slice<WorkLog> search(@Param("author") String author,
+            @Param("start") LocalDate start, @Param("end") LocalDate end, @Param("keyword") String keyword,
+            org.springframework.data.domain.Pageable page);
     Optional<WorkLog> findByAuthorIdAndDate(String authorId, LocalDate date);
     List<WorkLog> findByAuthorId(String authorId);
     @Lock(LockModeType.PESSIMISTIC_WRITE)

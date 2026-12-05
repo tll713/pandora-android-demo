@@ -41,7 +41,7 @@ public class Task {
     @OneToMany(mappedBy = "task", cascade = CascadeType.PERSIST, fetch = FetchType.EAGER)
     private List<TaskOwner> owners = new ArrayList<>();
 
-    @OneToMany(mappedBy = "task", fetch = FetchType.EAGER)
+    @OneToMany(mappedBy = "task", fetch = FetchType.LAZY)
     @OrderBy("at ASC")
     private List<TaskHistory> history = new ArrayList<>();
 

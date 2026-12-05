@@ -2184,3 +2184,22 @@ label.check-label {
 .color-presets { display:flex; flex-wrap:wrap; gap:8px; margin:2px 0 10px; }
 .color-swatch { width:26px; height:26px; padding:0; border:2px solid #fff; border-radius:8px; box-shadow:0 0 0 1px var(--line); cursor:pointer; }
 .color-swatch:hover { transform:scale(1.08); }
+
+.crm-page-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:0 0 12px; }
+.crm-card { border:1px solid var(--line); border-radius:12px; margin:10px 0; padding:10px; }
+.crm-card h4, .detail-section .table-top h3 { margin:0; }
+.crm-meta { margin:4px 0; color:var(--muted); font-size:13px; overflow-wrap:anywhere; }
+.crm-right { padding:8px 0; border-top:1px solid var(--line); }
+.crm-right small { margin-left:10px; color:var(--muted); }
+.crm-checklist { max-height:180px; min-width:0; overflow:auto; border:1px solid var(--line); border-radius:8px; }
+.crm-checklist .check-label + .check-label { margin-top:5px; }
+.crm-overview-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin:0 0 18px; }
+.crm-overview-card { display:grid; gap:6px; padding:16px 18px; border:1px solid var(--line); border-radius:14px; background:#fff; }
+.crm-overview-card span { font-size:13px; color:var(--muted); }
+.crm-overview-card strong { font-size:26px; color:var(--green); font-variant-numeric:tabular-nums; }
+.crm-overview-card small { font-size:11px; color:var(--muted); }
+.crm-store-box { padding:16px 22px 22px; display:grid; gap:12px; }
+#crm-store-upload { display:flex; flex-wrap:wrap; align-items:flex-end; gap:12px; }
+#crm-store-upload label { flex:1 1 320px; min-width:260px; white-space:nowrap; }
+#crm-store-upload input[type="file"] { width:100%; min-width:240px; padding:8px 10px; }
+@media(max-width:760px) { .crm-overview-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } #crm-store-upload label { white-space:normal; } }

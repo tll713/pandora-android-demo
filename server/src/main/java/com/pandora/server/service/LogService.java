@@ -29,7 +29,7 @@ public class LogService {
 
     public List<WorkLog> getVisibleLogs(User user) {
         if (user.isGlobal()) return workLogRepository.findAll();
-        if (user.getRole() == User.Role.EMPLOYEE) return workLogRepository.findByAuthorId(user.getId());
+        if (!user.isManager()) return workLogRepository.findByAuthorId(user.getId());
         Set<String> allowedAuthorIds = visibleAuthorIds(user);
         return workLogRepository.findAll().stream()
                 .filter(l -> allowedAuthorIds.contains(l.getAuthorId()))
@@ -49,7 +49,7 @@ public class LogService {
     private List<WorkLog> getRecentLogs(User user, LocalDate end, int days) {
         LocalDate start = end.minusDays(days - 1);
         if (user.isGlobal()) return workLogRepository.findByDateBetween(start, end);
-        if (user.getRole() == User.Role.EMPLOYEE) return workLogRepository.findByAuthorIdAndDateBetween(user.getId(), start, end);
+        if (!user.isManager()) return workLogRepository.findByAuthorIdAndDateBetween(user.getId(), start, end);
         Set<String> allowedAuthorIds = visibleAuthorIds(user);
         return workLogRepository.findByDateBetween(start, end).stream()
                 .filter(l -> allowedAuthorIds.contains(l.getAuthorId()))
@@ -61,11 +61,11 @@ public class LogService {
         return all.stream().filter(l -> l.getDate().isBefore(before)).collect(Collectors.toList());
     }
 
-    // 创始人/管理员可查看所有人日志；部门负责人只看本部门；团队长只看本部门员工；员工只看自己
+    // 创始人/管理员可查看所有人日志；部门负责人只看本部门；团队长只看本部门员工；员工/股东只看自己
     public boolean canViewLog(User user, String authorId) {
         if (user == null || authorId == null) return false;
         if (user.isGlobal() || user.getId().equals(authorId)) return true;
-        if (user.getRole() == User.Role.EMPLOYEE) return false;
+        if (!user.isManager()) return false;
         return userRepository.findById(authorId)
                 .map(author -> Objects.equals(user.getDepartment(), author.getDepartment())
                         && (user.getRole() != User.Role.TEAM_LEAD || author.getRole() == User.Role.EMPLOYEE))
@@ -123,7 +123,8 @@ public class LogService {
         title = title.trim();
         if (title.length() > 80) throw new IllegalArgumentException("日志标题不能超过 80 个字");
 
-        String taskId = (String) values.get("taskId");
+        String taskId = values.containsKey("taskId") ? (String) values.get("taskId")
+                : existing != null ? existing.getTaskId() : "";
         if (taskId != null && !taskId.isEmpty()) {
             Task task = taskService.getTask(taskId);
             if (task == null || !taskService.canSeeTask(author, task))
@@ -131,7 +132,8 @@ public class LogService {
         } else {
             taskId = "";
         }
-        String tagId = (String) values.get("tagId");
+        String tagId = values.containsKey("tagId") ? (String) values.get("tagId")
+                : existing != null ? existing.getTagId() : null;
         if (tagId != null && tagId.length() > 40) throw new IllegalArgumentException("日志标签格式不正确");
         if (tagId != null && tagId.isBlank()) tagId = null;
 
@@ -142,6 +144,7 @@ public class LogService {
             v.setTitle(existing.getTitle());
             v.setContent(existing.getContent());
             v.setTaskId(existing.getTaskId());
+            v.setTagId(existing.getTagId());
             v.setAt(existing.getUpdatedAt() != null ? existing.getUpdatedAt() : at);
             v.setActorId(existing.getAuthorId());
             existing.getVersions().add(v);

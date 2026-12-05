@@ -3,11 +3,13 @@ package com.pandora.server.service;
 import com.pandora.server.model.*;
 import com.pandora.server.repository.*;
 import org.springframework.stereotype.Service;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import jakarta.persistence.LockModeType;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Clock;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.stream.Collectors;
@@ -23,12 +25,14 @@ public class TaskService {
     private final PinRepository pinRepository;
     private final TagRepository tagRepository;
     private final NotificationService notifications;
+    private final JdbcClient db;
+    private final Clock businessClock;
     @PersistenceContext private EntityManager entityManager;
 
     public TaskService(TaskRepository taskRepository, TaskOwnerRepository taskOwnerRepository,
                        TaskHistoryRepository taskHistoryRepository, ChangeRequestRepository changeRequestRepository,
                        UserRepository userRepository, PinRepository pinRepository, TagRepository tagRepository,
-                       NotificationService notifications) {
+                       NotificationService notifications, JdbcClient db, Clock businessClock) {
         this.taskRepository = taskRepository;
         this.taskOwnerRepository = taskOwnerRepository;
         this.taskHistoryRepository = taskHistoryRepository;
@@ -37,14 +41,52 @@ public class TaskService {
         this.pinRepository = pinRepository;
         this.tagRepository = tagRepository;
         this.notifications = notifications;
+        this.db = db;
+        this.businessClock = businessClock;
     }
 
     // ============ 查询 ============
 
     public List<Task> getVisibleTasks(User user) {
         if (user.isGlobal()) return taskRepository.findByDeletedFalse();
-        if (user.isManager()) return taskRepository.findVisibleToDepartment(user.getDepartment());
+        if (user.isManager()) return taskRepository.findVisibleToCreatorOrDepartmentOwner(
+                user.getId(), user.getDepartment(), user.getRole() == User.Role.DEPT_MANAGER, User.Role.EMPLOYEE);
         return taskRepository.findVisibleToCreatorOrOwner(user.getId());
+    }
+
+    public String visibleTaskVersion(User user) {
+        String select = "SELECT t.id, t.revision, t.status, t.tag_id FROM tasks t WHERE t.deleted = FALSE";
+        var query = user.isGlobal() ? db.sql(select) : db.sql(select + "\n" + """
+                AND (t.creator_id = :actor OR EXISTS (
+                    SELECT 1 FROM task_owners o JOIN users u ON u.id=o.user_id
+                    WHERE o.task_id=t.id AND (o.user_id=:actor OR (u.department=:department
+                        AND (:departmentManager=TRUE OR (:teamLead=TRUE AND u.role='EMPLOYEE'))))
+                ))
+                """).param("actor", user.getId()).param("departmentManager", user.getRole() == User.Role.DEPT_MANAGER)
+                .param("teamLead", user.getRole() == User.Role.TEAM_LEAD).param("department", user.getDepartment());
+        return taskVersion(query.query((rs, row) -> new VersionRow(rs.getString(1), rs.getInt(2),
+                rs.getString(3), rs.getString(4))).list());
+    }
+
+    public String loadedTaskVersion(List<Task> tasks) {
+        return taskVersion(tasks.stream().map(task -> new VersionRow(task.getId(), task.getRevision(),
+                task.getStatus().name(), task.getTagId())).toList());
+    }
+
+    private record VersionRow(String id, int revision, String status, String tagId) {}
+
+    private String taskVersion(List<VersionRow> rows) {
+        StringBuilder versionData = new StringBuilder();
+        rows.stream().sorted(Comparator.comparing(VersionRow::id)).forEach(row ->
+                versionData.append(row.id()).append('|').append(row.revision()).append('|')
+                        .append(row.status()).append('|').append(row.tagId()).append('|').append('\n'));
+        return WriteReceiptService.hash(versionData.toString());
+    }
+
+    /** 主日历只返回当前用户负责且与所选范围相交的任务。 */
+    public List<Task> getCalendarTasks(User user, java.time.LocalDate from, java.time.LocalDate to) {
+        if (from == null || to == null || to.isBefore(from)) throw new IllegalArgumentException("日期范围无效");
+        return taskRepository.findCalendarTasks(user.getId(), from.atStartOfDay(), to.plusDays(1).atStartOfDay());
     }
 
     public Task getTask(String taskId) {
@@ -55,12 +97,7 @@ public class TaskService {
         if (task == null || task.getDeleted()) return false;
         if (user.isGlobal()) return true;
         if (task.getCreatorId().equals(user.getId())) return true;
-        boolean isOwner = task.getOwners().stream().anyMatch(o -> o.getUser().getId().equals(user.getId()));
-        if (isOwner) return true;
-        if (user.isManager()) {
-            return task.getOwners().stream().anyMatch(o -> o.getUser().getDepartment().equals(user.getDepartment()));
-        }
-        return false;
+        return task.getOwners().stream().anyMatch(o -> canSeeUser(user, o.getUser()));
     }
 
     public boolean canWorkOnTask(User user, Task task) {
@@ -73,11 +110,21 @@ public class TaskService {
         return task.getOwners().stream().allMatch(o -> canSeeUser(user, o.getUser().getId()));
     }
 
+    public boolean canDeleteTask(User user, Task task) {
+        if (!canManageTask(user, task)) return false;
+        return user.isGlobal() || task.getOwners().stream().anyMatch(o -> o.getUser().getId().equals(user.getId()));
+    }
+
     public boolean canSeeUser(User user, String targetId) {
-        User target = userRepository.findById(targetId).orElse(null);
-        if (target == null) return false;
-        if (user.isGlobal() || user.getId().equals(targetId)) return true;
-        return user.isManager() && target.getDepartment().equals(user.getDepartment());
+        return canSeeUser(user, userRepository.findById(targetId).orElse(null));
+    }
+
+    private boolean canSeeUser(User user, User target) {
+        if (user == null || target == null) return false;
+        if (user.isGlobal() || user.getId().equals(target.getId())) return true;
+        return Objects.equals(user.getDepartment(), target.getDepartment()) &&
+                (user.getRole() == User.Role.DEPT_MANAGER ||
+                        (user.getRole() == User.Role.TEAM_LEAD && target.getRole() == User.Role.EMPLOYEE));
     }
 
     public List<User> getAllowedAssignees(User user) {
@@ -86,10 +133,37 @@ public class TaskService {
         return List.of(user);
     }
 
+    /** 服务端按组织层级确定直属上级，客户端不能指定审核人。 */
+    public List<User> getDirectReviewers(User proposer) {
+        if (proposer == null || !proposer.isOrganizationMember()) return List.of();
+        if (proposer.getDirectReviewerId() != null) {
+            return userRepository.findById(proposer.getDirectReviewerId())
+                    .filter(reviewer -> UserService.eligibleDirectReviewer(proposer, reviewer)).stream().toList();
+        }
+        List<User> members = userRepository.findAll().stream()
+                .filter(User::isOrganizationMember)
+                .filter(u -> !u.getId().equals(proposer.getId())).toList();
+        List<User> candidates;
+        if (proposer.getRole() == User.Role.EMPLOYEE) {
+            candidates = members.stream().filter(u -> Objects.equals(u.getDepartment(), proposer.getDepartment()) && u.getRole() == User.Role.TEAM_LEAD).toList();
+            if (candidates.isEmpty()) candidates = members.stream().filter(u -> Objects.equals(u.getDepartment(), proposer.getDepartment()) && u.getRole() == User.Role.DEPT_MANAGER).toList();
+        } else if (proposer.getRole() == User.Role.TEAM_LEAD) {
+            candidates = members.stream().filter(u -> Objects.equals(u.getDepartment(), proposer.getDepartment()) && u.getRole() == User.Role.DEPT_MANAGER).toList();
+        } else if (proposer.getRole() == User.Role.DEPT_MANAGER) {
+            candidates = members.stream().filter(User::isGlobal).toList();
+        } else {
+            candidates = members.stream().filter(User::isGlobal).toList();
+        }
+        return candidates;
+    }
+
+    public List<User> getDirectoryMembers(User user) {
+        if (user == null || !user.isEnabled()) return List.of();
+        return userRepository.findAll().stream().filter(User::isEnabled).toList();
+    }
+
     private boolean canAssignTaskTo(User proposer, User owner) {
-        if (!proposer.isManager()) return proposer.getId().equals(owner.getId());
-        return owner.getRole() != User.Role.ADMIN
-                && (proposer.isGlobal() || proposer.getDepartment().equals(owner.getDepartment()));
+        return owner.getRole() != User.Role.ADMIN && canSeeUser(proposer, owner);
     }
 
     // ============ 任务变更申请 ============
@@ -132,20 +206,48 @@ public class TaskService {
 
     @Transactional
     public ChangeRequest requestTaskChange(User proposer, String kind, Map<String, Object> values, String taskId, Object reviewerIds) {
-        List<String> selectedReviewers = validateReviewers(proposer, reviewerIds);
+        return requestTaskChange(proposer, kind, values, taskId, reviewerIds, true);
+    }
+
+    @Transactional
+    public ChangeRequest requestTaskChange(User proposer, String kind, Map<String, Object> values, String taskId,
+                                           Object reviewerIds, boolean deduplicateLegacyCreates) {
+        return requestTaskChange(proposer, kind, values, taskId, reviewerIds, null, deduplicateLegacyCreates);
+    }
+
+    @Transactional
+    public ChangeRequest requestTaskChange(User proposer, String kind, Map<String, Object> values, String taskId,
+                                           Object reviewerIds, String proposeReason, boolean deduplicateLegacyCreates) {
         if (!Set.of("create", "edit", "delete").contains(kind)) throw new IllegalArgumentException("未知变更类型");
+        String trimmedProposeReason = proposeReason == null ? null : proposeReason.trim();
+        if (trimmedProposeReason != null && trimmedProposeReason.isEmpty()) trimmedProposeReason = null;
+        if (trimmedProposeReason != null && trimmedProposeReason.length() > 500) {
+            throw new IllegalArgumentException("申请原因不能超过 500 字");
+        }
+        List<String> selectedReviewers;
+        if ("create".equals(kind)) {
+            User currentProposer = userRepository.findForUpdate(proposer.getId())
+                    .orElseThrow(() -> new IllegalArgumentException("申请人不存在"));
+            entityManager.refresh(currentProposer, LockModeType.PESSIMISTIC_WRITE);
+            List<User> superiors = getDirectReviewers(currentProposer);
+            if (superiors.size() != 1)
+                throw new IllegalArgumentException(currentProposer.getDirectReviewerId() == null
+                        ? "无法确定唯一直属上级，请联系管理员检查组织设置"
+                        : "已指定的直属审核人不可用，请联系管理员重新配置");
+            selectedReviewers = List.of(superiors.getFirst().getId());
+        } else {
+            selectedReviewers = validateReviewers(proposer, reviewerIds);
+        }
         if (!"create".equals(kind) && !proposer.isManager())
             throw new IllegalArgumentException("当前身份不能编辑或删除任务");
 
-        if ("create".equals(kind)) {
-            // Serialize identical creates from the same applicant, including network retries.
-            userRepository.findForUpdate(proposer.getId()).orElseThrow(() -> new IllegalArgumentException("申请人不存在"));
-        }
         Task task = null;
         if (!"create".equals(kind)) {
             task = lockTask(taskId);
             if (task == null) throw new IllegalArgumentException("任务不存在");
             if (!canManageTask(proposer, task)) throw new IllegalArgumentException("没有修改这项任务的权限");
+            if ("delete".equals(kind) && !canDeleteTask(proposer, task))
+                throw new IllegalArgumentException("只有任务负责人或管理员、创始人可以申请删除任务");
             if (changeRequestRepository.existsByTaskIdAndStatus(taskId, ChangeRequest.Status.PENDING))
                 throw new IllegalArgumentException("这项任务已有待审核变更");
         }
@@ -155,7 +257,7 @@ public class TaskService {
             after = validateTaskValues(proposer, values, task);
         }
 
-        if ("create".equals(kind)) {
+        if ("create".equals(kind) && deduplicateLegacyCreates) {
             for (ChangeRequest pending : changeRequestRepository.findByProposerId(proposer.getId())) {
                 if (pending.getKind() == ChangeRequest.Kind.CREATE && pending.getStatus() == ChangeRequest.Status.PENDING
                         && Objects.equals(fromJson(pending.getAfterJson()), after)
@@ -171,7 +273,8 @@ public class TaskService {
         req.setAfterJson(after != null ? toJson(after) : null);
         req.setBeforeJson(task != null ? toJson(taskToMap(task)) : null);
         req.setExpectedRevision(task != null ? task.getRevision() : 0);
-        req.setCreatedAt(LocalDateTime.now());
+        req.setProposeReason(trimmedProposeReason);
+        req.setCreatedAt(LocalDateTime.now(businessClock));
         req.setReviewersJson(toJson(selectedReviewers));
         req.setReviewsJson("[]");
         return changeRequestRepository.save(req);
@@ -201,7 +304,8 @@ public class TaskService {
         catch (java.time.DateTimeException e) { throw new IllegalArgumentException("请输入有效的开始时间"); }
         if (startAt.compareTo(dueAt) > 0) throw new IllegalArgumentException("结束时间不能早于开始时间");
         String priority = (String) values.get("priority");
-        if (!Set.of("high", "medium", "low").contains(priority)) throw new IllegalArgumentException("请选择优先级");
+        if (priority == null || !Set.of("high", "medium", "low").contains(priority))
+            throw new IllegalArgumentException("请选择优先级");
         String detail = (String) values.get("detail");
         if (detail != null && detail.trim().length() > 2000) throw new IllegalArgumentException("任务说明不能超过 2000 个字");
         detail = detail == null ? "" : detail.trim();
@@ -250,7 +354,7 @@ public class TaskService {
 
         req.setStatus(ChangeRequest.Status.WITHDRAWN);
         req.setReviewerId(actor.getId());
-        req.setReviewedAt(LocalDateTime.now());
+        req.setReviewedAt(LocalDateTime.now(businessClock));
         req.setReason(ownRequest ? "申请人主动撤回" : "有尚未提交意见的审核人已不可用");
         return changeRequestRepository.save(req);
     }
@@ -271,7 +375,7 @@ public class TaskService {
         if (!approve && note.isEmpty()) throw new IllegalArgumentException("请填写驳回原因");
         if (note.length() > 500) throw new IllegalArgumentException("审核备注不能超过 500 个字");
 
-        LocalDateTime at = LocalDateTime.now();
+        LocalDateTime at = LocalDateTime.now(businessClock);
         List<Map<String, Object>> records = new ArrayList<>(reviews(req));
         records.add(Map.of("reviewer", reviewer.getId(), "approve", approve, "reason", note, "at", at.toString()));
         req.setReviewsJson(toJson(records));
@@ -379,7 +483,7 @@ public class TaskService {
         if (!canWorkOnTask(user, task)) throw new IllegalArgumentException("只有任务负责人可以完成任务");
         if (task.getStatus() == Task.Status.DONE) throw new IllegalArgumentException("任务已经完成");
         task.setStatus(Task.Status.DONE);
-        task.setCompletedAt(LocalDateTime.now());
+        task.setCompletedAt(LocalDateTime.now(businessClock));
         addHistory(task, user.getId(), "标记任务完成，无需审核");
         notifications.publish(taskAudience(task), "tasks", task.getId(), task.getTitle(), "任务已完成，任务看板已更新");
         return taskRepository.save(task);
@@ -467,7 +571,7 @@ public class TaskService {
     private void addHistory(Task task, String actorId, String text) {
         TaskHistory h = new TaskHistory();
         h.setTask(task);
-        h.setAt(LocalDateTime.now());
+        h.setAt(LocalDateTime.now(businessClock));
         h.setActorId(actorId);
         h.setText(text);
         taskHistoryRepository.save(h);

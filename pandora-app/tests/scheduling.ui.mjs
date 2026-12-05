@@ -51,8 +51,10 @@ async function longPress(locator) {
 }
 async function release(date,type='touchEnd') {
   if(date) {
-    const box=await page.locator(`[data-todo-drop="${date}"]`).boundingBox();
+    const target=page.locator(`[data-todo-drop="${date}"]`);await target.scrollIntoViewIfNeeded();
+    const box=await target.boundingBox();
     await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:box.x+box.width/2,y:box.y+20}]});
+    await page.locator(`[data-todo-drop="${date}"].is-drop-target,[data-todo-drop="${date}"].is-invalid-drop`).waitFor();
   }
   await cdp.send('Input.dispatchTouchEvent',{type,touchPoints:[]});
 }
@@ -162,4 +164,7 @@ try {
   }
   assert.deepEqual(errors,[]);
   console.log('Scheduling passed: overflow long press, cancel/invalid restore, future-only move, undo, matching task scopes, personal list scope, directory history and comment retry.');
+} catch(error) {
+  console.error('Scheduling UI diagnostics:',JSON.stringify({moves,errors,todo:db.todos[11]}));
+  throw error;
 } finally {await browser.close();}

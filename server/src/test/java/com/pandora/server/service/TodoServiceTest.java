@@ -60,4 +60,23 @@ class TodoServiceTest {
         service.undoMove("lin","todo",todo.getMoveToken());
         assertEquals(today,todo.getDate());
     }
+
+    @Test
+    void respectsInjectedBeijingBusinessClockAcrossUtcDateBoundary() {
+        DailyTodoRepository repository = mock(DailyTodoRepository.class);
+        // 2026-10-31T16:30:00Z is 2026-11-01T00:30:00+08:00 in Beijing
+        java.time.Clock beijingClock = java.time.Clock.fixed(
+                java.time.Instant.parse("2026-10-31T16:30:00Z"),
+                ZoneId.of("Asia/Shanghai"));
+        TodoService service = new TodoService(repository, beijingClock);
+        DailyTodo todo = new DailyTodo();
+        todo.setId("todo-tz"); todo.setOwnerId("lin"); todo.setTitle("跨月校验");
+        todo.setDate(LocalDate.of(2026, 10, 30));
+        when(repository.findById("todo-tz")).thenReturn(Optional.of(todo));
+        when(repository.save(todo)).thenReturn(todo);
+
+        // Moving to 2026-10-31 must fail because in Asia/Shanghai today is already 2026-11-01
+        assertThrows(IllegalArgumentException.class, () -> service.move("lin", "todo-tz", "2026-10-31"));
+        assertSame(todo, service.move("lin", "todo-tz", "2026-11-01"));
+    }
 }

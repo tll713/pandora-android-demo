@@ -32,6 +32,9 @@ public class ChangeRequest {
     @Column(name = "expected_revision")
     private Integer expectedRevision;
 
+    @Column(name = "propose_reason", length = 500)
+    private String proposeReason;
+
     @Column(length = 500)
     private String reason;
 
@@ -74,6 +77,8 @@ public class ChangeRequest {
     public void setBeforeJson(String beforeJson) { this.beforeJson = beforeJson; }
     public Integer getExpectedRevision() { return expectedRevision; }
     public void setExpectedRevision(Integer expectedRevision) { this.expectedRevision = expectedRevision; }
+    public String getProposeReason() { return proposeReason; }
+    public void setProposeReason(String proposeReason) { this.proposeReason = proposeReason; }
     public String getReason() { return reason; }
     public void setReason(String reason) { this.reason = reason; }
     public String getReviewerId() { return reviewerId; }

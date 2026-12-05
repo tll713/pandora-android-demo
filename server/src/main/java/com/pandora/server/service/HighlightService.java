@@ -23,27 +23,34 @@ public class HighlightService {
         this.taskService = taskService; this.notifications = notifications;
     }
 
-    public List<Highlight> getAll() { return highlights.findAllByOrderByPositionAscIdAsc(); }
+    /** 个人事项不再对外提供，历史数据保留在库中但不返回。 */
+    public List<Highlight> getAll() {
+        return highlights.findAllByOrderByPositionAscIdAsc().stream()
+                .filter(h -> !"personal".equals(h.getKind())).toList();
+    }
 
     public List<Highlight> visibleTo(User user, List<Task> visibleTasks) {
-        Set<String> taskIds = visibleTasks.stream().map(Task::getId).collect(Collectors.toSet());
-        return getAll().stream().filter(Highlight::isEnabled)
-                .filter(h -> !h.getKind().equals("personal") || h.getAudience().equals(user.getId()))
+        List<Highlight> enabled = getAll().stream().filter(Highlight::isEnabled).toList();
+        Set<String> taskIds;
+        if (visibleTasks == null) {
+            var linkedIds = enabled.stream().filter(h -> "dispatch".equals(h.getKind())).map(Highlight::getTaskId)
+                    .filter(Objects::nonNull).distinct().toList();
+            taskIds = tasks.findAllById(linkedIds).stream().filter(task -> taskService.canSeeTask(user, task))
+                    .map(Task::getId).collect(Collectors.toSet());
+        } else {
+            taskIds = visibleTasks.stream().map(Task::getId).collect(Collectors.toSet());
+        }
+        return enabled.stream()
                 .filter(h -> !h.getKind().equals("dispatch") || taskIds.contains(h.getTaskId())).toList();
     }
 
-    public record Input(String kind, String audience, Integer position, String title, String content, String taskId, Boolean enabled) {}
+    public record Input(String kind, Integer position, String title, String content, String taskId, Boolean enabled) {}
 
     @Transactional
     public Highlight save(String id, Input input) {
-        if (input.kind() == null || !Set.of("company", "dispatch", "personal").contains(input.kind()))
+        if (input.kind() == null || !Set.of("company", "dispatch").contains(input.kind()))
             throw new IllegalArgumentException("请选择有效的十大内容板块");
         String audience = "";
-        if (input.kind().equals("personal")) {
-            audience = input.audience() == null ? "" : input.audience().trim();
-            User target = users.findById(audience).orElseThrow(() -> new IllegalArgumentException("请选择展示对象"));
-            if (!target.isEnabled()) throw new IllegalArgumentException("不能为停用成员发布个人内容");
-        }
         if (input.position() == null || input.position() < 1 || input.position() > 10)
             throw new IllegalArgumentException("展示位置需为 1～10，每个板块最多十项");
         if (input.title() == null || input.title().isBlank() || input.title().trim().length() > 120)
@@ -90,7 +97,6 @@ public class HighlightService {
         if (!h.isEnabled()) return new HashSet<>();
         Task task = h.getKind().equals("dispatch") ? tasks.findById(h.getTaskId()).orElse(null) : null;
         return users.findAll().stream().filter(User::isEnabled)
-                .filter(u -> !h.getKind().equals("personal") || h.getAudience().equals(u.getId()))
                 .filter(u -> !h.getKind().equals("dispatch") || taskService.canSeeTask(u, task))
                 .map(User::getId).collect(Collectors.toCollection(HashSet::new));
     }

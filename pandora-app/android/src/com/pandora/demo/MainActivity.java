@@ -27,10 +27,14 @@ import java.util.Arrays;
 public final class MainActivity extends Activity {
     private WebView web;
     private ValueCallback<Uri[]> fileCallback;
+    private CrmDeviceBridge crmDevice;
+    private byte[] template;
+    private static final int TEMPLATE_REQUEST = 102;
+    private static final String XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
     private static final int AVATAR_REQUEST = 101;
     private static final String ORIGIN = "appassets.androidplatform.net";
     private static final Set<String> FILES = new HashSet<>(Arrays.asList(
-        "index.html", "favicon.svg", "src/app.js", "src/domain.js", "src/date-picker.js", "src/style.css", "src/mobile.css"
+        "index.html", "favicon.svg", "src/app.js", "src/domain.js", "src/date-picker.js", "src/crm.js", "src/style.css", "src/mobile.css"
     ));
     // Generated from the build configuration; release builds require HTTPS.
     private static final String API_BASE = BuildConfig.API_BASE;
@@ -57,19 +61,39 @@ public final class MainActivity extends Activity {
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(true);
         settings.setMixedContentMode(BuildConfig.ALLOW_HTTP ? WebSettings.MIXED_CONTENT_ALWAYS_ALLOW : WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        settings.setUserAgentString(settings.getUserAgentString() + " PandoraAndroid/0.5.24");
+        settings.setUserAgentString(settings.getUserAgentString() + " PandoraAndroid/" + BuildConfig.VERSION_NAME);
+        crmDevice = new CrmDeviceBridge(this);
+        web.addJavascriptInterface(crmDevice, "PandoraCrmDevice");
         web.setWebChromeClient(new WebChromeClient() {
             @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (fileCallback != null) fileCallback.onReceiveValue(null);
                 fileCallback = callback;
                 Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
-                intent.setType("image/*");
-                intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/jpeg", "image/png", "image/webp"});
+                String[] acceptTypes = params != null && params.getAcceptTypes() != null ? params.getAcceptTypes() : new String[0];
+                boolean spreadsheet = false;
+                for (String type : acceptTypes) {
+                    if (type == null) continue;
+                    String lower = type.toLowerCase(java.util.Locale.ROOT);
+                    if (XLSX.equals(lower) || lower.contains("spreadsheet") || lower.contains("excel")
+                            || lower.contains(".xlsx") || lower.contains("csv") || lower.contains(".csv")) {
+                        spreadsheet = true;
+                        break;
+                    }
+                }
+                if (!spreadsheet && params != null && params.getFilenameHint() != null) {
+                    String hint = params.getFilenameHint().toLowerCase(java.util.Locale.ROOT);
+                    if (hint.endsWith(".xlsx") || hint.endsWith(".csv")) spreadsheet = true;
+                }
+                intent.setType(spreadsheet ? "*/*" : "image/*");
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, spreadsheet
+                        ? new String[]{XLSX, "application/vnd.ms-excel", "text/csv", "text/comma-separated-values",
+                                "application/csv", "text/plain", "application/octet-stream", "application/zip"}
+                        : new String[]{"image/jpeg", "image/png", "image/webp"});
                 try { startActivityForResult(intent, AVATAR_REQUEST); }
                 catch (ActivityNotFoundException e) {
                     fileCallback.onReceiveValue(null); fileCallback = null;
-                    Toast.makeText(MainActivity.this, "未找到可用的图片选择器", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, "未找到可用的文件选择器", Toast.LENGTH_SHORT).show();
                 }
                 return true;
             }
@@ -82,7 +106,7 @@ public final class MainActivity extends Activity {
                 Uri url = req.getUrl();
                 // 本地资源由本应用提供；只允许构建时指定的 API 来源。
                 if (!isLocal(url)) {
-                    if (apiOrigin().equals(url.getScheme() + "://" + url.getAuthority())) return null;
+                    if (!req.isForMainFrame() && apiOrigin().equals(url.getScheme() + "://" + url.getAuthority())) return null;
                     return response(403, "Forbidden", "text/plain", "External requests disabled");
                 }
                 String path = req.getUrl().getPath();
@@ -91,7 +115,7 @@ public final class MainActivity extends Activity {
                 try {
                     String mime = file.endsWith(".js") ? "text/javascript" : file.endsWith(".css") ? "text/css" : file.endsWith(".svg") ? "image/svg+xml" : "text/html";
                     Map<String, String> headers = new HashMap<>();
-                    String csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' " + apiOrigin() + "; object-src 'none'; base-uri 'self'";
+                    String csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' " + apiOrigin() + "; object-src 'none'; frame-src 'none'; base-uri 'self'";
                     InputStream body;
                     if (file.equals("index.html")) {
                         // 在页面脚本执行前注入 API 基地址；nonce 保证 CSP 下仅这段内联脚本可执行
@@ -133,8 +157,41 @@ public final class MainActivity extends Activity {
     private WebResourceResponse response(int status, String reason, String mime, String text) {
         return new WebResourceResponse(mime, "UTF-8", status, reason, new HashMap<>(), new ByteArrayInputStream(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
     }
+    void saveExcelTemplate(byte[] bytes) {
+        saveExcelFile(bytes, "线上商城订单导入模板.xlsx");
+    }
+
+    void saveExcelFile(byte[] bytes, String fileName) {
+        if (template != null) return;
+        template = bytes;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType(XLSX);
+        intent.putExtra(Intent.EXTRA_TITLE, (fileName == null || fileName.trim().isEmpty()) ? "潘多拉导出台账.xlsx" : fileName);
+        try { startActivityForResult(intent, TEMPLATE_REQUEST); }
+        catch (ActivityNotFoundException unavailable) {
+            template = null;
+            Toast.makeText(this, "未找到可用的文件保存位置", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == TEMPLATE_REQUEST) {
+            byte[] bytes = template;
+            template = null;
+            if (resultCode == RESULT_OK && bytes != null && data != null && data.getData() != null) {
+                try (java.io.OutputStream output = getContentResolver().openOutputStream(data.getData(), "wt")) {
+                    if (output == null) throw new java.io.IOException("no output stream");
+                    output.write(bytes);
+                    Toast.makeText(this, "Excel 文件已保存", Toast.LENGTH_SHORT).show();
+                } catch (Exception unavailable) {
+                    Toast.makeText(this, "无法保存 Excel 文件", Toast.LENGTH_SHORT).show();
+                }
+            } else if (resultCode != RESULT_OK) {
+                Toast.makeText(this, "已取消保存 Excel 文件", Toast.LENGTH_SHORT).show();
+            }
+        }
         if (requestCode == AVATAR_REQUEST && fileCallback != null) {
             fileCallback.onReceiveValue(resultCode == RESULT_OK && data != null && data.getData() != null ? new Uri[]{data.getData()} : null);
             fileCallback = null;
@@ -146,5 +203,5 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("退出", (dialog, which) -> finish()).setNegativeButton("继续使用", null).show();
         });
     }
-    @Override protected void onDestroy() { if (fileCallback != null) {fileCallback.onReceiveValue(null);fileCallback=null;} web.destroy(); super.onDestroy(); }
+    @Override protected void onDestroy() { if (fileCallback != null) {fileCallback.onReceiveValue(null);fileCallback=null;} if (crmDevice != null) crmDevice.clear(); web.destroy(); super.onDestroy(); }
 }

@@ -11,7 +11,13 @@ await page.clock.install({ time: new Date('2026-10-23T10:00:00+08:00') });
 const members = [{ id: 'manager', name: '沈知夏', phone:'13800138000',gender:'女',idNumber:'11010119900101001X', role: 'DEPT_MANAGER', roleName: '部门负责人', department: '产品设计部', avatar: '夏', color: 'green' },
   { id: 'lin', name: '林予安', role: 'EMPLOYEE', roleName: '员工', department: '产品设计部' }];
 const makeLog = (id, date, author = 'manager') => ({ id, date, author, title: `${date} 工作日志`, content: `${date} 完成客户需求整理`, versions: [], updatedAt: `${date}T18:00:00`, taskId: '' });
-const logs = [makeLog('today', '2026-10-23'), makeLog('before', '2026-10-21'), makeLog('month', '2026-10-05'), makeLog('other', '2026-10-23', 'lin')];
+const logs = [
+  { ...makeLog('today', '2026-10-23'), content: '【今日完成】\n完成主流程\n\n【下一步计划】\n准备验收\n\n【问题与协助】\n无', taskId: 't1', versions: [
+    { title: '第一版', content: '【今日完成】\n初稿\n\n【下一步计划】\n补充细节\n\n【问题与协助】\n无', at: '2026-10-23T12:00:00', actor: 'manager' },
+    { title: '第二版', content: '【今日完成】\n修订稿\n\n【下一步计划】\n准备提测\n\n【问题与协助】\n无', at: '2026-10-23T16:00:00', actor: 'manager' }
+  ] },
+  makeLog('before', '2026-10-21'), makeLog('month', '2026-10-05'), makeLog('other', '2026-10-23', 'lin')
+];
 const history = [makeLog('old', '2026-09-05'), makeLog('other-old', '2026-09-05', 'lin')];
 const db = { logs, members, tasks: [
   { id: 't1', title: '需求整理', detail: '', owners: ['manager'], creator: 'manager', dueAt: '2026-10-24T18:00', status: 'doing', priority: 'medium', history: [] },
@@ -47,6 +53,7 @@ await page.route('**/api/**', async route => {
     logs.push(log);
     return respond(log);
   }
+  if (/\/logs\/[^/]+\/comments$/.test(url.pathname)) return respond([]);
   return respond({ error: 'unexpected request' }, 404);
 });
 const checks = [];
@@ -96,8 +103,19 @@ try {
   await page.getByRole('button', { name: '保存日志', exact: true }).click();
   await page.locator('.journal-day.is-written').nth(2).waitFor();
   await page.locator('.journal-day').first().click();
-  assert.equal(await page.locator('[name="content"]').inputValue(), logs[0].content);
+  assert.equal(await page.locator('[name="content"]').inputValue(), '完成主流程');
+  assert.equal(await page.locator('[name="plan"]').inputValue(), '准备验收');
+  assert.equal(await page.locator('[name="taskId"]').inputValue(), 't1');
   await close();
+  await go('logs');
+  await page.locator('.log-results [data-action="log"][data-id="today"]').click();
+  const summaries = await page.locator('#modal .version-item summary').allTextContents();
+  assert.equal(summaries.length, 2);
+  assert.match(summaries[0], /^历史版本 2 · /);
+  assert.match(summaries[1], /^历史版本 1 · /);
+  assert.equal(await page.locator('#modal .report-sections').count(), 3);
+  await close();
+  await go('mine');
   checks.push('本月统计准确、无重复导航、最近三天可直接补写及编辑');
   await page.locator('.settings-list [data-action="profile-details"]').click();
   assert.match(await page.locator('#modal').innerText(), /性别[\s\S]*女[\s\S]*身份证号[\s\S]*11010119900101001X[\s\S]*手机号[\s\S]*13800138000/);

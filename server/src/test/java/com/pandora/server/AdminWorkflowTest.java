@@ -30,7 +30,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.datasource.driver-class-name=org.h2.Driver",
         "spring.datasource.username=sa", "spring.datasource.password=",
         "spring.jpa.hibernate.ddl-auto=create-drop", "spring.sql.init.mode=never",
-        "spring.jpa.show-sql=false", "debug=false", "logging.level.root=WARN", "logging.level.org.hibernate.SQL=WARN"
+        "spring.jpa.show-sql=false", "debug=false", "logging.level.root=WARN", "logging.level.org.hibernate.SQL=WARN",
+        "pandora.login.max-failures=2"
 })
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
@@ -43,7 +44,7 @@ class AdminWorkflowTest {
     @Autowired JdbcTemplate jdbc;
     @Autowired com.pandora.server.repository.TagRepository tags;
     @MockBean DataSeeder seeder;
-    private String admin, founder, employee;
+    private String admin, founder, employee, teamLead;
 
     @BeforeEach
     void setup() {
@@ -51,7 +52,7 @@ class AdminWorkflowTest {
         jdbc.execute("ALTER TABLE tasks ALTER COLUMN created_at SET DEFAULT CURRENT_TIMESTAMP");
         jdbc.execute("ALTER TABLE work_logs ALTER COLUMN created_at SET DEFAULT CURRENT_TIMESTAMP");
         jdbc.execute("ALTER TABLE work_logs ALTER COLUMN updated_at SET DEFAULT CURRENT_TIMESTAMP");
-        for (var role : new User.Role[]{User.Role.ADMIN, User.Role.FOUNDER, User.Role.EMPLOYEE}) {
+        for (var role : new User.Role[]{User.Role.ADMIN, User.Role.FOUNDER, User.Role.EMPLOYEE, User.Role.TEAM_LEAD}) {
             User u = new User();
             u.setId(role.name().toLowerCase()); u.setRole(role);
             u.setName(role.name()); u.setDepartment("研发部");
@@ -61,6 +62,7 @@ class AdminWorkflowTest {
         admin = auth.authenticate("ADMIN", "test-pass-123");
         founder = auth.authenticate("FOUNDER", "test-pass-123");
         employee = auth.authenticate("EMPLOYEE", "test-pass-123");
+        teamLead = auth.authenticate("TEAM_LEAD", "test-pass-123");
     }
 
     private JsonNode call(String method, String path, String token, Object body) throws Exception {
@@ -72,6 +74,130 @@ class AdminWorkflowTest {
         request.header("Authorization", "Bearer " + token);
         if (body != null) request.contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(body));
         return json.readTree(mvc.perform(request).andExpect(status().isOk()).andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void retriedWriteKeepsOneRecordAndIndependentActionsStillWork() throws Exception {
+        String date = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).toString();
+        var body = Map.of("date", date, "title", "幂等测试事项");
+        String key = "a".repeat(32);
+        var first = keyedPost("/api/todos", key, body);
+        assertEquals(first.path("id"), keyedPost("/api/todos", key, body).path("id"));
+        assertNotEquals(first.path("id"), keyedPost("/api/todos", "b".repeat(32), body).path("id"));
+        mvc.perform(post("/api/todos").header("Authorization", "Bearer " + employee).header("Idempotency-Key", key)
+                .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(Map.of("date", date, "title", "变更内容"))))
+                .andExpect(status().isConflict());
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM daily_todos WHERE title = ?", Integer.class, body.get("title")));
+
+        var log = Map.of("values", Map.of("date", date, "content", "幂等测试日志"));
+        var firstLog = keyedPost("/api/logs", "c".repeat(32), log);
+        var edited = Map.of("logId", firstLog.path("id").asText(),
+                "values", Map.of("date", date, "content", "幂等测试日志修订"));
+        keyedPost("/api/logs", "d".repeat(32), edited);
+        assertEquals(firstLog.path("id"), keyedPost("/api/logs", "d".repeat(32), edited).path("id"));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM log_versions WHERE log_id=? AND content=?",
+                Integer.class, firstLog.path("id").asText(), "幂等测试日志"));
+
+        String taskId = "idempotency-task";
+        jdbc.update("INSERT INTO tasks (id,title,priority,due_at,creator_id,status,revision,deleted) VALUES (?, ?, 'MEDIUM', ?, 'employee','TODO',1,FALSE)",
+                taskId, "幂等测试任务", java.time.LocalDate.parse(date).atTime(18, 0));
+        jdbc.update("INSERT INTO task_owners (task_id,user_id) VALUES (?, 'employee')", taskId);
+        String path = "/api/tasks/" + taskId + "/progress";
+        var note = Map.of("text", "幂等测试进展");
+        var firstProgress = keyedPost(path, "e".repeat(32), note);
+        assertEquals(firstProgress.path("id"), keyedPost(path, "e".repeat(32), note).path("id"));
+        keyedPost(path, "f".repeat(32), note);
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM task_history WHERE task_id=?", Integer.class, taskId));
+        jdbc.update("DELETE FROM task_history WHERE task_id=?", taskId);
+        jdbc.update("DELETE FROM task_owners WHERE task_id=?", taskId);
+        jdbc.update("DELETE FROM tasks WHERE id=?", taskId);
+    }
+
+    private JsonNode keyedPost(String path, String key, Object body) throws Exception {
+        var response = mvc.perform(post(path).header("Authorization", "Bearer " + employee).header("Idempotency-Key", key)
+                .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(body)))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        return json.readTree(response.getContentAsByteArray());
+    }
+
+    @Test
+    void logsSearchBeyondFirstFiveHundredAndCountsBusinessDates() throws Exception {
+        var today = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai"));
+        jdbc.update("INSERT INTO operation_logs (at, actor_id, actor_name, action, target, summary) VALUES (?, ?, ?, ?, ?, ?)",
+                today.minusDays(3).atTime(23, 59), "search-actor", "日志成员", "登录", "", "old-marker");
+        var batch = new java.util.ArrayList<Object[]>();
+        for (int i = 0; i < 1000; i++) batch.add(new Object[]{today.atStartOfDay(), "search-actor", "日志成员", "登录", "", "new-marker"});
+        jdbc.batchUpdate("INSERT INTO operation_logs (at, actor_id, actor_name, action, target, summary) VALUES (?, ?, ?, ?, ?, ?)", batch);
+        var old = call("GET", "/api/admin/operations/search?keyword=old-marker&actor=search-actor&from="
+                + today.minusDays(3) + "&to=" + today.minusDays(3), admin, null);
+        assertEquals(1, old.path("total").asInt());
+        assertEquals("old-marker", old.path("items").get(0).path("summary").asText());
+        assertTrue(old.path("today").asInt() >= 1000);
+        assertTrue(old.path("week").asInt() > old.path("today").asInt());
+        var first = call("GET", "/api/admin/operations/search?keyword=new-marker&page=1", admin, null);
+        var second = call("GET", "/api/admin/operations/search?keyword=new-marker&page=2", admin, null);
+        assertEquals(1000, first.path("total").asInt());
+        assertTrue(first.path("items").get(9).path("id").asLong() > second.path("items").get(0).path("id").asLong());
+        mvc.perform(get("/api/admin/operations/search").header("Authorization", "Bearer " + employee)).andExpect(status().isForbidden());
+    }
+
+    @Test
+    void loginLimitIsSharedAndLogoutRevokesOnlyItsOwnSession() throws Exception {
+        var invalid = json.writeValueAsString(Map.of("identifier", "FOUNDER", "password", "wrong-password"));
+        for (int i = 0; i < 2; i++) mvc.perform(post("/api/auth/login").contentType(MediaType.APPLICATION_JSON).content(invalid))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post("/api/auth/login").contentType(MediaType.APPLICATION_JSON).content(invalid))
+                .andExpect(status().isTooManyRequests()).andExpect(header().exists("Retry-After"));
+        jdbc.update("UPDATE login_attempts SET expires_at=CURRENT_TIMESTAMP");
+        mvc.perform(post("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(Map.of("identifier", "FOUNDER", "password", "test-pass-123"))))
+                .andExpect(status().isOk());
+        var login = json.writeValueAsString(Map.of("identifier", "EMPLOYEE", "password", "test-pass-123"));
+        var first = json.readTree(mvc.perform(post("/api/auth/login").contentType(MediaType.APPLICATION_JSON).content(login))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
+        String logoutToken = first.path("logoutToken").asText();
+        mvc.perform(get("/api/auth/me").header("Authorization", "Bearer " + logoutToken)).andExpect(status().isUnauthorized());
+        mvc.perform(post("/api/auth/logout").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(Map.of("logoutToken", logoutToken)))).andExpect(status().isNoContent());
+        mvc.perform(get("/api/auth/me").header("Authorization", "Bearer " + first.path("token").asText())).andExpect(status().isUnauthorized());
+        call("GET", "/api/auth/me", employee, null);
+    }
+
+    @Test
+    void designatedReviewerResolvesMultipleTeamLeadsWithoutChangingOldRequests() throws Exception {
+        var secondLead = new User();
+        secondLead.setId("second-lead"); secondLead.setName("Second Lead"); secondLead.setDepartment("研发部");
+        secondLead.setRole(User.Role.TEAM_LEAD); secondLead.setPasswordHash(encoder.encode("test-pass-123"));
+        users.saveAndFlush(secondLead);
+        try {
+            var profile = new java.util.HashMap<String, Object>(Map.of("name", "Employee",
+                    "phone", "13800138099", "gender", "男", "department", "研发部", "role", "EMPLOYEE", "enabled", true));
+            profile.put("directReviewerId", "team_lead");
+            call("PUT", "/api/admin/users/employee", admin, profile);
+            employee = auth.authenticate("Employee", "test-pass-123");
+            var due = java.time.LocalDate.now().plusDays(1).atTime(18, 0).toString();
+            var input = Map.of("kind", "create", "values", Map.of("title", "指定审核人",
+                    "owners", List.of("employee"), "dueAt", due, "priority", "medium"));
+            var old = call("POST", "/api/tasks/requests", employee, input);
+            assertEquals("team_lead", old.path("reviewers").get(0).asText());
+
+            profile.put("directReviewerId", secondLead.getId());
+            call("PUT", "/api/admin/users/employee", admin, profile);
+            employee = auth.authenticate("Employee", "test-pass-123");
+            var newest = call("POST", "/api/tasks/requests", employee, input);
+            assertEquals(secondLead.getId(), newest.path("reviewers").get(0).asText());
+            var prior = call("GET", "/api/workspace", employee, null).path("db").path("requests");
+            assertEquals("team_lead", java.util.stream.StreamSupport.stream(prior.spliterator(), false)
+                    .filter(request -> old.path("id").equals(request.path("id"))).findFirst().orElseThrow()
+                    .path("reviewers").get(0).asText());
+            secondLead.setEnabled(false); users.saveAndFlush(secondLead);
+            mvc.perform(post("/api/tasks/requests").header("Authorization", "Bearer " + employee)
+                    .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(input)))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error").value("已指定的直属审核人不可用，请联系管理员重新配置"));
+        } finally {
+            jdbc.update("UPDATE users SET name='EMPLOYEE', phone=NULL, direct_reviewer_id=NULL WHERE id='employee'");
+            users.deleteById(secondLead.getId());
+        }
     }
 
     @Test
@@ -119,6 +245,63 @@ class AdminWorkflowTest {
         assertTrue(directory.findValues("idNumber").isEmpty());
         assertTrue(directory.findValues("passwordHash").isEmpty());
         assertTrue(call("GET", "/api/workspace", employee, null).get("db").get("members").findValues("phone").isEmpty());
+    }
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void directoryWorkingDataFollowsRolesEvenWithACommonTask() throws Exception {
+        String password = "test-pass-123";
+        var scopes = Map.of("scope-dept", User.Role.DEPT_MANAGER, "scope-lead", User.Role.TEAM_LEAD,
+                "scope-outside", User.Role.EMPLOYEE);
+        for (var entry : scopes.entrySet()) {
+            var member = new User();
+            member.setId(entry.getKey());
+            member.setName(entry.getKey());
+            member.setRole(entry.getValue());
+            member.setDepartment(entry.getKey().equals("scope-outside") ? "外部门" : "研发部");
+            member.setPasswordHash(encoder.encode(password));
+            users.saveAndFlush(member);
+        }
+        var demoDay = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).minusDays(1);
+        var owners = List.of("employee", "scope-dept", "scope-lead", "scope-outside");
+        for (String owner : owners) {
+            jdbc.update("INSERT INTO tasks (id,title,priority,due_at,creator_id,status,revision,deleted) VALUES (?, ?, 'MEDIUM', ?, ?, 'TODO',1,FALSE)",
+                    "work-" + owner, "目录权限任务", demoDay.atTime(12, 0), owner);
+            jdbc.update("INSERT INTO task_owners (task_id,user_id) VALUES (?,?)", "work-" + owner, owner);
+            jdbc.update("INSERT INTO work_logs (id,author_id,date,title,content,is_demo) VALUES (?,?,?,?,?,FALSE)",
+                    "log-" + owner, owner, demoDay, "目录权限日志", "测试正文");
+        }
+        jdbc.update("INSERT INTO tasks (id,title,priority,due_at,creator_id,status,revision,deleted) VALUES ('scope-shared', '共同任务', 'MEDIUM', ?, 'scope-dept','TODO',1,FALSE)",
+                demoDay.atTime(12, 0));
+        for (String owner : List.of("scope-dept", "team_lead", "employee")) {
+            jdbc.update("INSERT INTO task_owners (task_id,user_id) VALUES ('scope-shared',?)", owner);
+        }
+        var expected = Map.of(admin, owners, founder, owners, auth.authenticate("scope-dept", password),
+                owners.subList(0, 3), teamLead, List.of("employee"), employee, List.of("employee"));
+        for (var entry : expected.entrySet()) {
+            String token = entry.getKey();
+            var allowed = entry.getValue();
+            var directory = call("GET", "/api/directory", token, null);
+            assertTrue(directory.findValuesAsText("id").containsAll(owners));
+            var workspace = call("GET", "/api/workspace", token, null).path("db");
+            assertTrue(workspace.path("members").findValuesAsText("id").containsAll(owners));
+            var taskIds = workspace.path("tasks").findValuesAsText("id");
+            assertTrue(taskIds.contains("scope-shared"));
+            var history = mvc.perform(get("/api/logs/history").param("before", demoDay.plusDays(1).toString())
+                    .header("Authorization", "Bearer " + token)).andExpect(status().isOk()).andReturn();
+            var historyIds = json.readTree(history.getResponse().getContentAsByteArray()).findValuesAsText("id");
+            for (String owner : owners) {
+                boolean visible = allowed.contains(owner);
+                assertEquals(visible, taskIds.contains("work-" + owner), "workspace role scope " + owner);
+                assertEquals(visible, historyIds.contains("log-" + owner), "history role scope " + owner);
+                mvc.perform(get("/api/tasks/work-" + owner).header("Authorization", "Bearer " + token))
+                        .andExpect(status().is(visible ? 200 : 403));
+                mvc.perform(get("/api/logs/log-" + owner).header("Authorization", "Bearer " + token))
+                        .andExpect(status().is(visible ? 200 : 404));
+                mvc.perform(get("/api/logs/search").param("author", owner).param("to", demoDay.toString())
+                        .header("Authorization", "Bearer " + token)).andExpect(status().is(visible ? 200 : 403));
+            }
+        }
     }
 
     @Test
@@ -188,7 +371,7 @@ class AdminWorkflowTest {
     @Test
     void accountMaintenanceProtectsPrivilegedUsersAndRevokesCredentials() throws Exception {
         String phone = "13800138001";
-        JsonNode created = call("POST", "/api/admin/users", admin, Map.of("phone", phone, "name", "新成员", "gender", "女", "idNumber", "11010119900101001X", "department", "研发部", "role", "EMPLOYEE"));
+        JsonNode created = call("POST", "/api/admin/users", admin, Map.of("phone", phone, "name", "新成员", "gender", "女", "idNumber", "11010119900101002X", "department", "研发部", "role", "EMPLOYEE"));
         String id = created.get("id").asText(), password = created.get("temporaryPassword").asText();
         assertEquals(18, password.length());
         assertTrue(password.matches(".*[A-Z].*") && password.matches(".*[a-z].*") && password.matches(".*[0-9].*") && password.matches(".*[^A-Za-z0-9].*"));
@@ -232,16 +415,16 @@ class AdminWorkflowTest {
         assertTrue(call("GET", "/api/admin/tasks", admin, null).findValuesAsText("id").contains(taskId));
 
         var edited = Map.of("title", "修改后的任务", "owners", new String[]{"employee"}, "dueAt", "2027-01-11T18:00", "priority", "low", "detail", "修改说明");
-        JsonNode edit = call("POST", "/api/tasks/requests", founder, Map.of("kind", "edit", "taskId", taskId, "values", edited));
+        JsonNode edit = call("POST", "/api/tasks/requests", founder, Map.of("kind", "edit", "taskId", taskId, "values", edited, "reviewers", new String[]{"admin"}));
         assertEquals("待审核任务", edit.get("before").get("title").asText());
         assertEquals("修改后的任务", edit.get("after").get("title").asText());
         call("POST", "/api/tasks/requests/" + edit.get("id").asText() + "/review", admin, Map.of("approve", true));
         assertTrue(call("GET", "/api/admin/tasks", founder, null).findValuesAsText("title").contains("修改后的任务"));
 
-        JsonNode deletion = call("POST", "/api/tasks/requests", admin, Map.of("kind", "delete", "taskId", taskId));
+        JsonNode deletion = call("POST", "/api/tasks/requests", admin, Map.of("kind", "delete", "taskId", taskId, "reviewers", new String[]{"founder"}));
         call("POST", "/api/tasks/requests/" + deletion.get("id").asText() + "/review", founder, Map.of("approve", false, "reason", "需要保留"));
         assertTrue(call("GET", "/api/admin/tasks", admin, null).findValuesAsText("id").contains(taskId));
-        JsonNode retry = call("POST", "/api/tasks/requests", admin, Map.of("kind", "delete", "taskId", taskId));
+        JsonNode retry = call("POST", "/api/tasks/requests", admin, Map.of("kind", "delete", "taskId", taskId, "reviewers", new String[]{"founder"}));
         call("POST", "/api/tasks/requests/" + retry.get("id").asText() + "/review", founder, Map.of("approve", true));
         assertFalse(call("GET", "/api/admin/tasks", admin, null).findValuesAsText("id").contains(taskId));
     }
@@ -264,14 +447,14 @@ class AdminWorkflowTest {
         assertEquals("tag-design", workspaceTask.path("tagId").asText());
 
         values.put("tagId", "tag-meeting");
-        JsonNode edit = call("POST", "/api/tasks/requests", admin, Map.of("kind", "edit", "taskId", taskId, "values", values));
+        JsonNode edit = call("POST", "/api/tasks/requests", admin, Map.of("kind", "edit", "taskId", taskId, "values", values, "reviewers", new String[]{"founder"}));
         assertEquals("tag-design", edit.path("before").path("tagId").asText());
         assertEquals("tag-design", jdbc.queryForObject("SELECT tag_id FROM tasks WHERE id=?", String.class, taskId));
         call("POST", "/api/tasks/requests/" + edit.get("id").asText() + "/review", founder, Map.of("approve", true));
         assertEquals("tag-meeting", jdbc.queryForObject("SELECT tag_id FROM tasks WHERE id=?", String.class, taskId));
 
         values.remove("tagId");
-        JsonNode legacy = call("POST", "/api/tasks/requests", admin, Map.of("kind", "edit", "taskId", taskId, "values", values));
+        JsonNode legacy = call("POST", "/api/tasks/requests", admin, Map.of("kind", "edit", "taskId", taskId, "values", values, "reviewers", new String[]{"founder"}));
         assertEquals("tag-meeting", legacy.path("after").path("tagId").asText());
         var oldSnapshot = legacy.path("after").deepCopy();
         ((com.fasterxml.jackson.databind.node.ObjectNode) oldSnapshot).remove("tagId");
@@ -280,7 +463,7 @@ class AdminWorkflowTest {
         assertEquals("tag-meeting", jdbc.queryForObject("SELECT tag_id FROM tasks WHERE id=?", String.class, taskId));
 
         values.put("tagId", "");
-        JsonNode clear = call("POST", "/api/tasks/requests", admin, Map.of("kind", "edit", "taskId", taskId, "values", values));
+        JsonNode clear = call("POST", "/api/tasks/requests", admin, Map.of("kind", "edit", "taskId", taskId, "values", values, "reviewers", new String[]{"founder"}));
         assertTrue(clear.path("after").path("tagId").isNull());
         call("POST", "/api/tasks/requests/" + clear.get("id").asText() + "/review", founder, Map.of("approve", true));
         assertNull(jdbc.queryForObject("SELECT tag_id FROM tasks WHERE id=?", String.class, taskId));
@@ -301,7 +484,7 @@ class AdminWorkflowTest {
         String taskId = original.path("taskId").asText();
 
         JsonNode creation = call("POST", "/api/tasks/requests", admin, Map.of("kind", "create", "values", values));
-        JsonNode edit = call("POST", "/api/tasks/requests", admin, Map.of("kind", "edit", "taskId", taskId, "values", values));
+        JsonNode edit = call("POST", "/api/tasks/requests", admin, Map.of("kind", "edit", "taskId", taskId, "values", values, "reviewers", new String[]{"founder"}));
         mvc.perform(delete("/api/admin/tags/" + tagId).header("Authorization", "Bearer " + admin))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.cleared").value(1));
         assertFalse(tags.existsById(tagId));
@@ -324,7 +507,7 @@ class AdminWorkflowTest {
         assertEquals("2027-01-04T09:00", task.get("startAt").asText());
         assertEquals("2027-01-10T18:00", task.get("dueAt").asText());
         var edited = Map.of("title", "延后一周", "owners", new String[]{"employee"}, "dueAt", "2027-01-17T18:00", "priority", "high");
-        JsonNode edit = call("POST", "/api/tasks/requests", founder, Map.of("kind", "edit", "taskId", taskId, "values", edited));
+        JsonNode edit = call("POST", "/api/tasks/requests", founder, Map.of("kind", "edit", "taskId", taskId, "values", edited, "reviewers", new String[]{"admin"}));
         assertEquals("2027-01-04T09:00", edit.get("before").get("startAt").asText());
         assertEquals("2027-01-04T09:00", edit.get("after").get("startAt").asText(), "Legacy clients must preserve start time");
         call("POST", "/api/tasks/requests/" + edit.get("id").asText() + "/review", admin, Map.of("approve", true));
@@ -340,6 +523,28 @@ class AdminWorkflowTest {
     }
 
     @Test
+    void workspaceAndDetailKeepCreatorAccessAfterOwnersTransfer() throws Exception {
+        jdbc.update("INSERT INTO tasks (id,title,priority,due_at,status,creator_id,revision,deleted) VALUES (?,?,?,?,?,?,?,?)",
+                "owner-transfer", "转部门后的任务", "HIGH", "2027-01-10 18:00:00", "TODO", "team_lead", 1, false);
+        jdbc.update("INSERT INTO task_owners (task_id,user_id) VALUES (?,?)", "owner-transfer", "employee");
+        jdbc.update("UPDATE users SET department=? WHERE id=?", "其他部门", "employee");
+        try {
+            for (String token : List.of(teamLead, employee, admin, founder)) {
+                JsonNode workspace = call("GET", "/api/workspace", token, null);
+                assertTrue(workspace.path("db").path("tasks").findValuesAsText("id").contains("owner-transfer"));
+                assertEquals("owner-transfer", call("GET", "/api/tasks/owner-transfer", token, null).path("id").asText());
+            }
+            String range = "/api/calendar/tasks?from=2027-01-10&to=2027-01-10";
+            assertFalse(call("GET", range, teamLead, null).findValuesAsText("id").contains("owner-transfer"));
+            assertTrue(call("GET", range, employee, null).findValuesAsText("id").contains("owner-transfer"));
+        } finally {
+            jdbc.update("DELETE FROM task_owners WHERE task_id=?", "owner-transfer");
+            jdbc.update("DELETE FROM tasks WHERE id=?", "owner-transfer");
+            jdbc.update("UPDATE users SET department=? WHERE id=?", "研发部", "employee");
+        }
+    }
+
+    @Test
     void employeeCanRequestOwnTasksButCannotAssignOthersOrReview() throws Exception {
         var values = Map.of("title", "本人创建任务", "owners", new String[]{"employee"}, "dueAt", "2027-01-10T18:00", "priority", "high", "detail", "本人负责");
         JsonNode request = call("POST", "/api/tasks/requests", employee, Map.of("kind", "create", "values", values));
@@ -351,10 +556,10 @@ class AdminWorkflowTest {
         mvc.perform(post("/api/tasks/requests").header("Authorization", "Bearer " + employee)
                 .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(Map.of("kind", "create", "values", forbiddenValues))))
                 .andExpect(status().isBadRequest());
-        call("POST", "/api/tasks/requests/" + request.get("id").asText() + "/review", admin, Map.of("approve", true));
+        call("POST", "/api/tasks/requests/" + request.get("id").asText() + "/review", teamLead, Map.of("approve", true));
         assertTrue(call("GET", "/api/workspace", employee, null).get("db").get("tasks").findValuesAsText("id").contains(taskId));
         mvc.perform(post("/api/tasks/requests").header("Authorization", "Bearer " + employee)
-                .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(Map.of("kind", "delete", "taskId", taskId))))
+                .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(Map.of("kind", "delete", "taskId", taskId, "reviewers", new String[]{"founder"}))))
                 .andExpect(status().isBadRequest());
     }
 
@@ -411,12 +616,9 @@ class AdminWorkflowTest {
         company.put("position", 11);
         mvc.perform(post("/api/admin/highlights").header("Authorization", "Bearer " + admin).contentType(MediaType.APPLICATION_JSON)
                 .content(json.writeValueAsString(company))).andExpect(status().isBadRequest());
-        String personal = call("POST", "/api/admin/highlights", founder, Map.of("kind", "personal", "audience", "employee", "position", 1, "title", "个人重点", "content", "只给本人展示")).get("id").asText();
-        assertEquals(1, notices(employee, personal).size());
-        assertTrue(notices(founder, personal).isEmpty());
-        call("POST", "/api/admin/highlights", admin, Map.of("kind", "personal", "audience", "founder", "position", 1, "title", "另一个人的重点", "content", "互不占位"));
-        assertTrue(call("GET", "/api/workspace", employee, null).get("db").get("highlights").findValuesAsText("id").contains(personal));
-        assertFalse(call("GET", "/api/workspace", founder, null).get("db").get("highlights").findValuesAsText("id").contains(personal));
+        mvc.perform(post("/api/admin/highlights").header("Authorization", "Bearer " + founder).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(Map.of("kind", "personal", "audience", "employee", "position", 1, "title", "个人重点", "content", "只给本人展示"))))
+                .andExpect(status().isBadRequest());
         company.put("position", 1); company.put("enabled", false);
         call("PUT", "/api/admin/highlights/" + id, founder, company);
         assertTrue(notices(employee, id).stream().anyMatch(n -> n.path("summary").asText().contains("撤下")));
@@ -456,14 +658,14 @@ class AdminWorkflowTest {
         JsonNode request = call("POST", "/api/tasks/requests", employee, Map.of("kind", "create", "values", values));
         String taskId = request.path("taskId").asText();
         assertTrue(notices(employee, taskId).isEmpty(), "pending applications do not update the task board");
-        call("POST", "/api/tasks/requests/" + request.path("id").asText() + "/review", admin, Map.of("approve", true));
+        call("POST", "/api/tasks/requests/" + request.path("id").asText() + "/review", teamLead, Map.of("approve", true));
         assertEquals(1, notices(employee, taskId).size());
         assertEquals("tasks", notices(employee, taskId).getFirst().path("kind").asText());
         call("POST", "/api/tasks/" + taskId + "/progress", employee, Map.of("text", "完成第一步"));
         call("POST", "/api/tasks/" + taskId + "/complete", employee, Map.of());
         assertEquals(3, notices(employee, taskId).size());
         assertTrue(notices(employee, taskId).stream().anyMatch(n -> n.path("summary").asText().contains("已完成")));
-        JsonNode deletion = call("POST", "/api/tasks/requests", admin, Map.of("kind", "delete", "taskId", taskId));
+        JsonNode deletion = call("POST", "/api/tasks/requests", admin, Map.of("kind", "delete", "taskId", taskId, "reviewers", new String[]{"founder"}));
         call("POST", "/api/tasks/requests/" + deletion.path("id").asText() + "/review", founder, Map.of("approve", true));
         assertEquals(4, notices(employee, taskId).size(), "notifications remain available after the task is removed");
 
@@ -476,7 +678,7 @@ class AdminWorkflowTest {
         call("POST", "/api/tasks/requests/" + reassigned.path("id").asText() + "/review", founder, Map.of("approve", true));
         assertTrue(notices(nextToken, reassignedId).isEmpty());
         var changed = Map.of("title", "新范围任务名称", "owners", new String[]{next.getId()}, "dueAt", "2027-01-10T18:00", "priority", "high");
-        JsonNode edit = call("POST", "/api/tasks/requests", admin, Map.of("kind", "edit", "taskId", reassignedId, "values", changed));
+        JsonNode edit = call("POST", "/api/tasks/requests", admin, Map.of("kind", "edit", "taskId", reassignedId, "values", changed, "reviewers", new String[]{"founder"}));
         call("POST", "/api/tasks/requests/" + edit.path("id").asText() + "/review", founder, Map.of("approve", true));
         assertEquals(2, notices(employee, reassignedId).size());
         assertTrue(notices(employee, reassignedId).stream().noneMatch(n -> n.path("title").asText().equals("新范围任务名称")));

@@ -12,10 +12,27 @@ import zipfile
 import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit
 
+def detect_java_home():
+    if os.environ.get('JAVA_HOME'):
+        return Path(os.environ['JAVA_HOME'])
+    javac = shutil.which('javac')
+    if javac:
+        return Path(javac).resolve().parents[1]
+    for base in (Path('C:/Program Files/Java'), Path('C:/Program Files/Eclipse Adoptium'), Path('C:/Program Files/Microsoft')):
+        if base.is_dir():
+            candidates = sorted(
+                (p for p in base.iterdir() if (p / 'bin/javac.exe').exists() or (p / 'bin/javac').exists()),
+                key=lambda p: p.name,
+                reverse=True,
+            )
+            if candidates:
+                return candidates[0]
+    return Path('.')
+
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
 parser.add_argument('--tools', type=Path, default=Path(os.environ['USERPROFILE']) / '.cache/pandora-android-tools')
-parser.add_argument('--java-home', type=Path, default=Path(os.environ.get('JAVA_HOME', 'C:/kaifa/Java')))
+parser.add_argument('--java-home', type=Path, default=detect_java_home())
 parser.add_argument('--sdk', type=Path, help='Use an installed Android SDK instead of downloading tools')
 parser.add_argument('--api-base', default=os.environ.get('PANDORA_API_BASE'), help='Backend URL ending in /api; HTTPS required unless --allow-http')
 parser.add_argument('--allow-http', action='store_true', help='Allow HTTP only for a local demonstration build')
@@ -59,7 +76,15 @@ BUILD.mkdir(parents=True, exist_ok=True)
 build_manifest = BUILD / 'AndroidManifest.xml'
 manifest.write(build_manifest, encoding='utf-8', xml_declaration=True)
 build_config = BUILD / 'BuildConfig.java'
-build_config.write_text('package com.pandora.demo; final class BuildConfig { static final String API_BASE = '+json.dumps(args.api_base)+'; static final boolean ALLOW_HTTP = '+str(args.allow_http).lower()+'; }', encoding='utf-8')
+build_config.write_text(
+    'package com.pandora.demo;\n'
+    'final class BuildConfig {\n'
+    f'    static final String API_BASE = {json.dumps(args.api_base)};\n'
+    f'    static final boolean ALLOW_HTTP = {str(args.allow_http).lower()};\n'
+    f'    static final String VERSION_NAME = {json.dumps(version)};\n'
+    '}\n',
+    encoding='utf-8',
+)
 
 def run(*cmd):
     print('Running:', Path(str(cmd[0])).name, flush=True)
@@ -94,10 +119,10 @@ BUILD.mkdir(parents=True, exist_ok=True)
 ASSETS = BUILD / 'assets/web'
 for folder in (ASSETS / 'src', BUILD / 'classes', BUILD / 'dex'):
     folder.mkdir(parents=True, exist_ok=True)
-assets = ['index.html', 'favicon.svg', 'src/app.js', 'src/domain.js', 'src/date-picker.js', 'src/style.css', 'src/mobile.css']
+assets = ['index.html', 'favicon.svg', 'src/app.js', 'src/domain.js', 'src/date-picker.js', 'src/crm.js', 'src/style.css', 'src/mobile.css']
 for name in assets:
     shutil.copy2(ROOT / name, ASSETS / name)
-run(JAVA / 'bin/javac.exe', '--release', '8', '-encoding', 'UTF-8', '-classpath', PLATFORM, '-d', BUILD / 'classes', ROOT / 'android/src/com/pandora/demo/MainActivity.java', build_config)
+run(JAVA / 'bin/javac.exe', '--release', '8', '-encoding', 'UTF-8', '-classpath', PLATFORM, '-d', BUILD / 'classes', *sorted((ROOT / 'android/src/com/pandora/demo').glob('*.java')), build_config)
 run(TOOLS / 'aapt.exe', 'package', '-f', '-M', build_manifest, '-S', ROOT / 'android/res', '-I', PLATFORM, '-A', BUILD / 'assets', '-F', BUILD / 'unsigned.apk')
 classes = list((BUILD / 'classes').rglob('*.class'))
 run(JAVA / 'bin/java.exe', '-cp', TOOLS / 'lib/d8.jar', 'com.android.tools.r8.D8', '--lib', PLATFORM, '--min-api', '26', '--output', BUILD / 'dex', *classes)
@@ -117,7 +142,14 @@ signed = BUILD / output.name
 store_pass = 'env:PANDORA_KEYSTORE_PASSWORD' if args.release else 'pass:android'
 key_pass = 'env:PANDORA_KEY_PASSWORD' if args.release and os.environ.get('PANDORA_KEY_PASSWORD') else store_pass
 run(JAVA / 'bin/java.exe', '-jar', TOOLS / 'lib/apksigner.jar', 'sign', '--ks', keystore, '--ks-key-alias', args.key_alias or 'pandora-demo', '--ks-pass', store_pass, '--key-pass', key_pass, '--out', signed, BUILD / 'aligned.apk')
-run(JAVA / 'bin/java.exe', '-jar', TOOLS / 'lib/apksigner.jar', 'verify', '--verbose', '--print-certs', signed)
+signature_report = subprocess.check_output([str(part) for part in
+    (JAVA / 'bin/java.exe', '-jar', TOOLS / 'lib/apksigner.jar', 'verify', '--verbose', '--print-certs', signed)], text=True)
+print(signature_report, end='')
+signers = {line.rsplit(':', 1)[-1].strip() for line in signature_report.splitlines()
+           if 'certificate SHA-256 digest:' in line}
+if len(signers) != 1:
+    raise SystemExit('Expected one Android signing certificate fingerprint.')
+signer_sha256 = signers.pop()
 run(TOOLS / 'zipalign.exe', '-c', '4', signed)
 run(TOOLS / 'aapt.exe', 'dump', 'badging', signed)
 shutil.copy2(signed, output)
@@ -125,6 +157,6 @@ with zipfile.ZipFile(output) as archive:
     for name in assets:
         assert archive.read('assets/web/' + name) == (ROOT / name).read_bytes(), name
     assert 'classes.dex' in archive.namelist()
-metadata = {'apk': output.name, 'version': version, 'versionCode': int(version_code), 'sha256': hashlib.sha256(output.read_bytes()).hexdigest(), 'bytes': output.stat().st_size, 'minimumAndroid': '8.0 (API 26)', 'targetSdk': 35, 'embeddedAssetsMatchSource': True, 'apiBase': args.api_base, 'allowsHttp': args.allow_http, 'buildKind': build_kind}
+metadata = {'apk': output.name, 'version': version, 'versionCode': int(version_code), 'sha256': hashlib.sha256(output.read_bytes()).hexdigest(), 'bytes': output.stat().st_size, 'minimumAndroid': '8.0 (API 26)', 'targetSdk': 35, 'embeddedAssetsMatchSource': True, 'apiBase': args.api_base, 'allowsHttp': args.allow_http, 'buildKind': build_kind, 'signerSha256': signer_sha256}
 (output.parent / 'apk-build.json').write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding='utf-8')
 print(json.dumps(metadata, ensure_ascii=False, indent=2))

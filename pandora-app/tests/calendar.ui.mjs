@@ -18,8 +18,6 @@ const tasks = Array.from({ length: 10 }, (_, index) => ({
 const highlights=[
   {id:'h2',kind:'company',position:2,title:'第二项公司重点',content:'第二项详情',enabled:true,audience:''},
   {id:'h1',kind:'company',position:1,title:'第一项公司重点',content:'<script>不应执行</script>\n重要事项完整正文',enabled:true,audience:''},
-  {id:'h3',kind:'personal',position:1,title:'我的重点',content:'个人事项完整正文',enabled:true,audience:'manager'},
-  {id:'h4',kind:'personal',position:1,title:'他人的重点',content:'不应展示',enabled:true,audience:'other'},
   {id:'h5',kind:'company',position:3,title:'已停用的重点',content:'不应展示',enabled:false,audience:''},
   {id:'h6',kind:'dispatch',position:1,title:'本周重要派发',content:'查看关联任务',taskId:'t1',enabled:true,audience:''}
 ];
@@ -118,6 +116,7 @@ try {
   tasks.push({id:'week-long',title:'持续一周的客户方案',startAt:'2026-10-26T09:00',dueAt:'2026-11-01T18:00',owners:['manager'],creator:'manager',priority:'medium',status:'doing',history:[]});
   tasks.push({id:'overlap-span',title:'同步准备评审材料',startAt:'2026-10-28T10:00',dueAt:'2026-10-30T17:00',owners:['manager'],creator:'manager',priority:'low',status:'todo',history:[]});
   tasks.push({id:'private-span',title:'无权限的跨天任务',startAt:'2026-10-26T09:00',dueAt:'2026-11-01T18:00',owners:['other'],creator:'other',priority:'low',status:'todo',history:[]});
+  tasks.push({id:'department-span',title:'同部门但非本人负责的任务',startAt:'2026-10-26T09:00',dueAt:'2026-11-01T18:00',owners:['lin'],creator:'lin',priority:'medium',status:'todo',history:[]});
   await page.reload();await page.locator('.nav [data-route=calendar]').click();
   await jump('2026-10-28');await mode('month');
   const bar=page.locator('.month-task-span[data-id=week-long]');
@@ -127,6 +126,7 @@ try {
   assert.equal(await bar.evaluate(el=>el.style.gridColumn),'2 / span 6');
   assert.notEqual(await bar.getAttribute('data-lane'),await page.locator('.month-task-span[data-id=overlap-span]').getAttribute('data-lane'));
   assert.equal(await page.locator('[data-id=private-span]').count(),0);
+  assert.equal(await page.locator('[data-id=department-span]').count(),0,'main month only shows tasks owned by the current user');
   for(const day of ['2026-10-26','2026-10-28','2026-10-31']) {
     await page.locator(`[data-day="${day}"]`).click();
     assert.equal(await page.locator('.calendar-selected-task[data-id=week-long]').count(),1,day);
@@ -137,6 +137,7 @@ try {
   await page.screenshot({path:path.join(output,'calendar-light-spanning-month.png'),fullPage:true});
   await mode('week');
   assert.equal(await page.locator('.timed-agenda [data-id=week-long]').count(),1);
+  assert.equal(await page.locator('.timed-agenda [data-id=department-span]').count(),0,'main week only shows tasks owned by the current user');
   await jump('2026-11-01');await mode('month');
   assert.equal(await page.locator('.month-task-span[data-id=week-long]').getAttribute('data-span-end'),'2026-11-01');
   assert.equal(await page.locator('.calendar-selected-task[data-id=week-long]').count(),1);
