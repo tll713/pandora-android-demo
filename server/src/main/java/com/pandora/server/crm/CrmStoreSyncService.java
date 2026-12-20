@@ -69,17 +69,19 @@ public class CrmStoreSyncService {
     }
 
     public SyncBatch syncNow(Actor actor) {
-        actor.requireManagement();
+        actor.require(CrmData.Permission.MALL_IMPORT);
         return run("MANUAL", null);
     }
 
     public SyncBatch retry(Actor actor, String batchId) {
-        actor.requireManagement();
+        actor.require(CrmData.Permission.MALL_IMPORT);
         return run("RETRY", batchId);
     }
 
     public SyncStatus status(Actor actor) {
-        actor.requireManagementRead();
+        if (!actor.managementRead() && !actor.hasPermission(CrmData.Permission.MALL_IMPORT)) {
+            throw CrmAccessService.forbidden();
+        }
         String source = store.sourceName(properties.getSource());
         List<SyncBatch> batches = db.sql("SELECT * FROM crm_store_sync_batches ORDER BY started_at DESC LIMIT 20")
                 .query(this::mapBatch).list();
@@ -88,7 +90,9 @@ public class CrmStoreSyncService {
     }
 
     public SyncBatchDetail detail(Actor actor, String batchId) {
-        actor.requireManagementRead();
+        if (!actor.managementRead() && !actor.hasPermission(CrmData.Permission.MALL_IMPORT)) {
+            throw CrmAccessService.forbidden();
+        }
         List<SyncItem> items = db.sql("""
                 SELECT item_kind,external_id,external_updated_at,external_version,status,error
                 FROM crm_store_sync_items WHERE batch_id=?

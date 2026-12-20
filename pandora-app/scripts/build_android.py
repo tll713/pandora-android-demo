@@ -36,6 +36,7 @@ parser.add_argument('--java-home', type=Path, default=detect_java_home())
 parser.add_argument('--sdk', type=Path, help='Use an installed Android SDK instead of downloading tools')
 parser.add_argument('--api-base', default=os.environ.get('PANDORA_API_BASE'), help='Backend URL ending in /api; HTTPS required unless --allow-http')
 parser.add_argument('--allow-http', action='store_true', help='Allow HTTP only for a local demonstration build')
+parser.add_argument('--allow-screen-capture', action='store_true', help='Allow screenshots in non-release builds only')
 parser.add_argument('--output', type=Path, help='Override APK destination')
 parser.add_argument('--version-code', type=int, help='Explicit versionCode for a release')
 parser.add_argument('--release', action='store_true', help='Require HTTPS and an explicit release signing key')
@@ -53,8 +54,8 @@ except ValueError:
     parser.error('API URL contains an invalid port')
 if api.scheme != 'https' and not args.allow_http:
     parser.error('HTTPS is required; --allow-http is for local demonstration only')
-if args.release and (args.allow_http or not args.keystore or not args.key_alias or args.key_alias == 'pandora-demo' or args.version_code is None):
-    parser.error('--release requires HTTPS, --keystore, --key-alias and --version-code; demo signing and --allow-http are forbidden')
+if args.release and (args.allow_http or args.allow_screen_capture or not args.keystore or not args.key_alias or args.key_alias == 'pandora-demo' or args.version_code is None):
+    parser.error('--release requires HTTPS, FLAG_SECURE, --keystore, --key-alias and --version-code; demo signing, --allow-http and --allow-screen-capture are forbidden')
 if args.release and not os.environ.get('PANDORA_KEYSTORE_PASSWORD'):
     parser.error('Set PANDORA_KEYSTORE_PASSWORD (and optionally PANDORA_KEY_PASSWORD) for release signing')
 if args.keystore and not args.keystore.is_file():
@@ -81,6 +82,7 @@ build_config.write_text(
     'final class BuildConfig {\n'
     f'    static final String API_BASE = {json.dumps(args.api_base)};\n'
     f'    static final boolean ALLOW_HTTP = {str(args.allow_http).lower()};\n'
+    f'    static final boolean ALLOW_SCREEN_CAPTURE = {str(args.allow_screen_capture).lower()};\n'
     f'    static final String VERSION_NAME = {json.dumps(version)};\n'
     '}\n',
     encoding='utf-8',

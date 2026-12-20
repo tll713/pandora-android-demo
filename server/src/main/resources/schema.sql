@@ -32,9 +32,12 @@ CREATE TABLE IF NOT EXISTS users (
   gender VARCHAR(8),
   id_number VARCHAR(18),
   department VARCHAR(40) NOT NULL,
-  role ENUM('ADMIN','FOUNDER','SHAREHOLDER','DEPT_MANAGER','TEAM_LEAD','EMPLOYEE') NOT NULL,
+  role ENUM('ADMIN','FOUNDER','SHAREHOLDER','PARTNER','OPERATIONS_PARTNER','RESOURCE_PARTNER','DEPT_MANAGER','TEAM_LEAD','EMPLOYEE') NOT NULL,
   avatar VARCHAR(10),
   avatar_data LONGTEXT,
+  avatar_storage_key VARCHAR(255),
+  avatar_mime VARCHAR(64),
+  avatar_sha256 VARCHAR(64),
   color VARCHAR(10),
   password_hash VARCHAR(100) NOT NULL,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -52,11 +55,18 @@ EXECUTE pandora_reviewer_stmt;
 DEALLOCATE PREPARE pandora_reviewer_stmt;
 
 SET @pandora_shareholder_role_ddl = IF(
-  (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'users' AND column_name = 'role' AND column_type NOT LIKE '%SHAREHOLDER%') > 0,
-  'ALTER TABLE users MODIFY COLUMN role ENUM(''ADMIN'',''FOUNDER'',''SHAREHOLDER'',''DEPT_MANAGER'',''TEAM_LEAD'',''EMPLOYEE'') NOT NULL', 'SELECT 1');
+  (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'users' AND column_name = 'role' AND (column_type NOT LIKE '%SHAREHOLDER%' OR column_type NOT LIKE '%PARTNER%' OR column_type NOT LIKE '%OPERATIONS_PARTNER%' OR column_type NOT LIKE '%RESOURCE_PARTNER%')) > 0,
+  'ALTER TABLE users MODIFY COLUMN role ENUM(''ADMIN'',''FOUNDER'',''SHAREHOLDER'',''PARTNER'',''OPERATIONS_PARTNER'',''RESOURCE_PARTNER'',''DEPT_MANAGER'',''TEAM_LEAD'',''EMPLOYEE'') NOT NULL', 'SELECT 1');
 PREPARE pandora_shareholder_role_stmt FROM @pandora_shareholder_role_ddl;
 EXECUTE pandora_shareholder_role_stmt;
 DEALLOCATE PREPARE pandora_shareholder_role_stmt;
+
+SET @pandora_avatar_storage_ddl = IF(
+  (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'users' AND column_name = 'avatar_storage_key') = 0,
+  'ALTER TABLE users ADD COLUMN avatar_storage_key VARCHAR(255) NULL, ADD COLUMN avatar_mime VARCHAR(64) NULL, ADD COLUMN avatar_sha256 VARCHAR(64) NULL', 'SELECT 1');
+PREPARE pandora_avatar_storage_stmt FROM @pandora_avatar_storage_ddl;
+EXECUTE pandora_avatar_storage_stmt;
+DEALLOCATE PREPARE pandora_avatar_storage_stmt;
 
 SET @pandora_crm_tier_ddl = IF(
   (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'crm_customers') > 0
@@ -395,6 +405,7 @@ CREATE TABLE IF NOT EXISTS workspace_notifications (
   title VARCHAR(120) NOT NULL,
   summary VARCHAR(160) NOT NULL,
   created_at DATETIME(6) NOT NULL,
+  read_at DATETIME(6) NULL,
   INDEX idx_notification_recipient (recipient_id, created_at)
 );
 
@@ -518,3 +529,78 @@ SET @pandora_crm_rev_idx = IF(
 PREPARE pandora_migration FROM @pandora_crm_rev_idx;
 EXECUTE pandora_migration;
 DEALLOCATE PREPARE pandora_migration;
+
+-- 平滑升级：通知已读时间戳、合同存储解耦元数据列
+SET @pandora_notice_read_ddl = IF(
+  (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'workspace_notifications' AND column_name = 'read_at') = 0,
+  'ALTER TABLE workspace_notifications ADD COLUMN read_at DATETIME(6) NULL', 'SELECT 1');
+PREPARE pandora_migration FROM @pandora_notice_read_ddl;
+EXECUTE pandora_migration;
+DEALLOCATE PREPARE pandora_migration;
+
+SET @pandora_contract_storage_ddl = IF(
+  (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'crm_contracts') > 0
+  AND (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'crm_contracts' AND column_name = 'storage_key') = 0,
+  'ALTER TABLE crm_contracts ADD COLUMN storage_key VARCHAR(255) NULL, ADD COLUMN file_size BIGINT NULL, ADD COLUMN file_sha256 VARCHAR(64) NULL', 'SELECT 1');
+PREPARE pandora_migration FROM @pandora_contract_storage_ddl;
+EXECUTE pandora_migration;
+DEALLOCATE PREPARE pandora_migration;
+
+SET @pandora_contract_att_storage_ddl = IF(
+  (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'crm_contract_attachments') > 0
+  AND (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'crm_contract_attachments' AND column_name = 'storage_key') = 0,
+  'ALTER TABLE crm_contract_attachments MODIFY COLUMN file_data LONGBLOB NULL, ADD COLUMN storage_key VARCHAR(255) NULL, ADD COLUMN file_size BIGINT NULL, ADD COLUMN file_sha256 VARCHAR(64) NULL', 'SELECT 1');
+PREPARE pandora_migration FROM @pandora_contract_att_storage_ddl;
+EXECUTE pandora_migration;
+DEALLOCATE PREPARE pandora_migration;
+
+-- 平滑升级：客户负责部门、无固定期限合同、服务事项去“业务”化字段与独立营收来源
+SET @pandora_cust_dept_ddl = IF(
+  (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'crm_customers') > 0
+  AND (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'crm_customers' AND column_name = 'department') = 0,
+  'ALTER TABLE crm_customers ADD COLUMN department VARCHAR(60) NOT NULL DEFAULT '''', ADD INDEX idx_crm_customers_dept (department)', 'SELECT 1');
+PREPARE pandora_migration FROM @pandora_cust_dept_ddl;
+EXECUTE pandora_migration;
+DEALLOCATE PREPARE pandora_migration;
+
+SET @pandora_contract_type_ddl = IF(
+  (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'crm_contracts') > 0
+  AND (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'crm_contracts' AND column_name = 'contract_type') = 0,
+  'ALTER TABLE crm_contracts ADD COLUMN contract_type VARCHAR(20) NOT NULL DEFAULT ''LABOR'', ADD COLUMN indefinite BOOLEAN NOT NULL DEFAULT FALSE, MODIFY COLUMN ends_on DATE NULL', 'SELECT 1');
+PREPARE pandora_migration FROM @pandora_contract_type_ddl;
+EXECUTE pandora_migration;
+DEALLOCATE PREPARE pandora_migration;
+
+SET @pandora_biz_dept_ddl = IF(
+  (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'crm_business') > 0
+  AND (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'crm_business' AND column_name = 'recorded_by') = 0,
+  'ALTER TABLE crm_business MODIFY COLUMN customer_id VARCHAR(36) NULL, ADD COLUMN department VARCHAR(60) NOT NULL DEFAULT '''', ADD COLUMN recorded_by VARCHAR(30) NULL, ADD INDEX idx_crm_business_dept_date (department, business_date)', 'SELECT 1');
+PREPARE pandora_migration FROM @pandora_biz_dept_ddl;
+EXECUTE pandora_migration;
+DEALLOCATE PREPARE pandora_migration;
+
+SET @pandora_rev_source_ddl = IF(
+  (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'crm_revenue') > 0
+  AND (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'crm_revenue' AND column_name = 'source_type') = 0,
+  'ALTER TABLE crm_revenue MODIFY COLUMN business_id VARCHAR(36) NULL, ADD COLUMN source_type VARCHAR(20) NOT NULL DEFAULT ''SERVICE_ITEM'', ADD COLUMN customer_id VARCHAR(36) NULL, ADD COLUMN description VARCHAR(200) NULL, ADD INDEX idx_crm_revenue_source_date (source_type, entry_date)', 'SELECT 1');
+PREPARE pandora_migration FROM @pandora_rev_source_ddl;
+EXECUTE pandora_migration;
+DEALLOCATE PREPARE pandora_migration;
+
+SET @pandora_refund_ddl = IF(
+  EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='crm_revenue')
+  AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='crm_revenue' AND column_name='original_revenue_id'),
+  'ALTER TABLE crm_revenue ADD COLUMN original_revenue_id VARCHAR(36), ADD COLUMN confirmed_refund DECIMAL(14,2), ADD COLUMN refund_reason VARCHAR(200), ADD INDEX idx_crm_original_revenue (original_revenue_id)', 'SELECT 1');
+PREPARE pandora_migration FROM @pandora_refund_ddl;
+EXECUTE pandora_migration;
+DEALLOCATE PREPARE pandora_migration;
+
+-- Capture the previous schema before crm-schema.sql creates the grant tables.
+CREATE TABLE IF NOT EXISTS crm_migration_state (
+  migration_key VARCHAR(64) PRIMARY KEY,
+  pending BOOLEAN NOT NULL
+);
+INSERT IGNORE INTO crm_migration_state (migration_key, pending)
+SELECT 'dynamic-grants-v1',
+  EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name IN ('crm_roles','crm_customer_owners'))
+  AND NOT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name IN ('crm_permission_grants','crm_customer_grants'));

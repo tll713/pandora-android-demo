@@ -2203,3 +2203,13 @@ label.check-label {
 #crm-store-upload label { flex:1 1 320px; min-width:260px; white-space:nowrap; }
 #crm-store-upload input[type="file"] { width:100%; min-width:240px; padding:8px 10px; }
 @media(max-width:760px) { .crm-overview-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } #crm-store-upload label { white-space:normal; } }
+
+.tag.red { background:#fdecea; color:var(--red); }
+.perm-templates { display:flex; flex-wrap:wrap; gap:8px; margin:4px 0 10px; }
+.perm-matrix { display:grid; gap:8px; padding:10px; border:1px solid var(--line); border-radius:10px; background:#fbfcfa; }
+.perm-row { display:grid; grid-template-columns:minmax(0,1fr) 132px; gap:10px; align-items:center; padding:6px 4px; border-bottom:1px solid #eef1ec; }
+.perm-row:last-child { border-bottom:0; }
+.perm-row .check-label { margin:0; }
+.perm-row select { min-height:32px; padding:4px 8px; }
+.onboarding-section { grid-column:1 / -1; margin:8px 0 2px; padding-top:10px; border-top:1px solid var(--line); font-size:13px; font-weight:650; color:var(--green-dark); }
+.perm-chips { display:flex; flex-wrap:wrap; gap:4px; }

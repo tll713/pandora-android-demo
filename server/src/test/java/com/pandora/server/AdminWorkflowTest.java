@@ -580,11 +580,24 @@ class AdminWorkflowTest {
         javax.imageio.ImageIO.write(new java.awt.image.BufferedImage(32, 32, java.awt.image.BufferedImage.TYPE_INT_RGB), "jpeg", bytes);
         String avatar = "data:image/jpeg;base64," + java.util.Base64.getEncoder().encodeToString(bytes.toByteArray());
         call("PUT", "/api/auth/profile/avatar", employee, Map.of("avatarData", avatar));
-        assertEquals(avatar, call("GET", "/api/auth/me", employee, null).get("avatarData").asText());
+        JsonNode meAfterAvatar = call("GET", "/api/auth/me", employee, null);
+        assertTrue(meAfterAvatar.get("hasAvatar").asBoolean());
+        String avatarUrl = meAfterAvatar.get("avatarUrl").asText();
+        assertTrue(avatarUrl.startsWith("/api/files/avatars/employee"));
+        assertFalse(meAfterAvatar.has("avatarData"));
         assertFalse(call("GET", "/api/workspace", employee, null).get("db").get("members").findValues("avatarData").iterator().hasNext());
+        var avatarRes = mvc.perform(get(avatarUrl).header("Authorization", "Bearer " + employee))
+                .andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.IMAGE_JPEG))
+                .andExpect(header().exists("ETag"))
+                .andReturn().getResponse();
+        assertArrayEquals(bytes.toByteArray(), avatarRes.getContentAsByteArray());
+        mvc.perform(get(avatarUrl).header("Authorization", "Bearer " + employee)
+                .header("If-None-Match", avatarRes.getHeader("ETag")))
+                .andExpect(status().isNotModified());
         mvc.perform(put("/api/auth/profile/avatar").header("Authorization", "Bearer " + employee).contentType(MediaType.APPLICATION_JSON)
                 .content("{\"avatarData\":\"data:image/jpeg;base64,dGVzdA==\"}")).andExpect(status().isBadRequest());
-        assertEquals(avatar, call("GET", "/api/auth/me", employee, null).get("avatarData").asText());
+        assertEquals(avatarUrl, call("GET", "/api/auth/me", employee, null).get("avatarUrl").asText());
     }
 
     @Test

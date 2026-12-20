@@ -156,13 +156,19 @@ async function main() {
 
     await waitForServer();
 
-    const loginRes = await fetch(`${BASE}/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: '13900000001', password: 'BenchAdmin!2026' })
-    });
-    const loginData = await loginRes.json();
-    const token = loginData.token;
+    let loginData = null;
+    let token = null;
+    for (let attempt = 1; attempt <= 6; attempt++) {
+      const loginRes = await fetch(`${BASE}/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: '13900000001', password: 'BenchAdmin!2026' })
+      });
+      loginData = await loginRes.json();
+      token = loginData.token;
+      if (token) break;
+      await new Promise(r => setTimeout(r, 600));
+    }
     if (!token) throw new Error('Bootstrap admin login failed: ' + JSON.stringify(loginData) + '\n' + logTail);
 
     console.log('[4/4] Running MySQL 8.0.45 benchmark suite...');

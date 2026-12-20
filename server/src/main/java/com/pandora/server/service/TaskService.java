@@ -9,8 +9,11 @@ import jakarta.persistence.PersistenceContext;
 import jakarta.persistence.LockModeType;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.sql.Timestamp;
 import java.time.Clock;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.YearMonth;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -89,6 +92,355 @@ public class TaskService {
         return taskRepository.findCalendarTasks(user.getId(), from.atStartOfDay(), to.plusDays(1).atStartOfDay());
     }
 
+    /** 精简工作台摘要：供万级任务场景下免全量拉取返回看板 Top-20 与核心计数。 */
+    public Map<String, Object> getWorkspaceTaskSummary(User user) {
+        LocalDateTime now = LocalDateTime.now(businessClock);
+        LocalDate today = now.toLocalDate();
+        LocalDateTime monthStart = today.withDayOfMonth(1).atStartOfDay();
+        LocalDateTime nextMonthStart = monthStart.plusMonths(1);
+
+        long pending = countOrZero(db.sql("""
+                SELECT COUNT(*) FROM tasks t
+                WHERE t.deleted = FALSE AND t.status <> 'DONE'
+                  AND EXISTS (SELECT 1 FROM task_owners o WHERE o.task_id = t.id AND o.user_id = :actor)
+                """).param("actor", user.getId()).query(Long.class).single());
+
+        long doneThisMonth = countOrZero(db.sql("""
+                SELECT COUNT(*) FROM tasks t
+                WHERE t.deleted = FALSE AND t.status = 'DONE'
+                  AND COALESCE(t.completed_at, t.due_at) >= :monthStart
+                  AND COALESCE(t.completed_at, t.due_at) < :nextMonthStart
+                  AND EXISTS (SELECT 1 FROM task_owners o WHERE o.task_id = t.id AND o.user_id = :actor)
+                """).param("actor", user.getId()).param("monthStart", monthStart).param("nextMonthStart", nextMonthStart)
+                .query(Long.class).single());
+
+        long overdue = countOrZero(db.sql("""
+                SELECT COUNT(*) FROM tasks t
+                WHERE t.deleted = FALSE AND t.status <> 'DONE' AND t.due_at < :now
+                  AND EXISTS (SELECT 1 FROM task_owners o WHERE o.task_id = t.id AND o.user_id = :actor)
+                """).param("actor", user.getId()).param("now", now).query(Long.class).single());
+
+        long totalVisible = countVisibleTasks(user);
+
+        List<TaskProjection> boardRows = db.sql("""
+                SELECT t.id, t.title, t.detail, t.priority, t.start_at, t.due_at, t.status,
+                       t.creator_id, t.created_at, t.completed_at, t.revision, t.tag_id
+                FROM tasks t
+                WHERE t.deleted = FALSE AND t.status <> 'DONE'
+                  AND EXISTS (SELECT 1 FROM task_owners o WHERE o.task_id = t.id AND o.user_id = :actor)
+                ORDER BY t.due_at ASC, t.id ASC
+                LIMIT 20
+                """).param("actor", user.getId()).query(this::mapProjection).list();
+
+        List<Map<String, Object>> boardItems = hydrateTaskMaps(boardRows, false);
+        Map<String, Long> counts = new HashMap<>();
+        counts.put("pending", pending);
+        counts.put("doneThisMonth", doneThisMonth);
+        counts.put("overdue", overdue);
+        counts.put("totalVisible", totalVisible);
+
+        Map<String, Object> summary = new HashMap<>();
+        summary.put("boardItems", boardItems);
+        summary.put("counts", counts);
+        return summary;
+    }
+
+    /** 月视图按天聚合摘要：每日最多返回 3 条轻量摘要与当日总任务数。 */
+    public Map<String, Object> getMonthSummary(User user, YearMonth month) {
+        if (month == null) throw new IllegalArgumentException("月份格式无效");
+        LocalDate monthStart = month.atDay(1);
+        LocalDate monthEnd = month.atEndOfMonth();
+        List<TaskProjection> rows = db.sql("""
+                SELECT t.id, t.title, t.detail, t.priority, t.start_at, t.due_at, t.status,
+                       t.creator_id, t.created_at, t.completed_at, t.revision, t.tag_id
+                FROM tasks t
+                WHERE t.deleted = FALSE
+                  AND COALESCE(t.start_at, t.due_at) < :endExclusive
+                  AND t.due_at >= :start
+                  AND EXISTS (SELECT 1 FROM task_owners o WHERE o.task_id = t.id AND o.user_id = :actor)
+                ORDER BY COALESCE(t.start_at, t.due_at) ASC, t.due_at ASC, t.id ASC
+                """)
+                .param("actor", user.getId())
+                .param("start", monthStart.atStartOfDay())
+                .param("endExclusive", monthEnd.plusDays(1).atStartOfDay())
+                .query(this::mapProjection).list();
+
+        Map<String, Integer> dayCounts = new LinkedHashMap<>();
+        Map<String, List<TaskProjection>> dayTop = new LinkedHashMap<>();
+        Set<String> visibleIds = new LinkedHashSet<>();
+
+        for (TaskProjection row : rows) {
+            LocalDate startDate = (row.startAt() != null ? row.startAt() : row.dueAt()).toLocalDate();
+            LocalDate endDate = row.dueAt().toLocalDate();
+            LocalDate first = startDate.isBefore(monthStart) ? monthStart : startDate;
+            LocalDate last = endDate.isAfter(monthEnd) ? monthEnd : endDate;
+            for (LocalDate day = first; !day.isAfter(last); day = day.plusDays(1)) {
+                String key = day.toString();
+                dayCounts.merge(key, 1, Integer::sum);
+                List<TaskProjection> bucket = dayTop.computeIfAbsent(key, k -> new ArrayList<>(3));
+                if (bucket.size() < 3) {
+                    bucket.add(row);
+                    visibleIds.add(row.id());
+                }
+            }
+        }
+
+        Map<String, List<String>> ownersByTask = loadOwnerIds(visibleIds);
+        Map<String, Map<String, Object>> itemCache = new HashMap<>();
+        for (TaskProjection row : rows) {
+            if (visibleIds.contains(row.id())) {
+                itemCache.putIfAbsent(row.id(), toCalendarProjectionMap(row, ownersByTask.getOrDefault(row.id(), List.of())));
+            }
+        }
+
+        Map<String, Map<String, Object>> days = new LinkedHashMap<>();
+        for (var entry : dayCounts.entrySet()) {
+            String key = entry.getKey();
+            List<Map<String, Object>> items = dayTop.getOrDefault(key, List.of()).stream()
+                    .map(p -> itemCache.get(p.id())).toList();
+            days.put(key, Map.of("count", entry.getValue(), "items", items));
+        }
+        return Map.of("month", month.toString(), "days", days, "totalTasks", rows.size());
+    }
+
+    /** 单日任务分页查询：供月历 +N 弹窗按页加载。 */
+    public Map<String, Object> getDayTasksPage(User user, LocalDate date, int page, int size) {
+        if (date == null) throw new IllegalArgumentException("日期无效");
+        int p = Math.max(1, page);
+        int s = Math.max(1, Math.min(100, size));
+        LocalDateTime start = date.atStartOfDay();
+        LocalDateTime endExclusive = date.plusDays(1).atStartOfDay();
+
+        long total = countOrZero(db.sql("""
+                SELECT COUNT(*) FROM tasks t
+                WHERE t.deleted = FALSE
+                  AND COALESCE(t.start_at, t.due_at) < :endExclusive
+                  AND t.due_at >= :start
+                  AND EXISTS (SELECT 1 FROM task_owners o WHERE o.task_id = t.id AND o.user_id = :actor)
+                """).param("actor", user.getId()).param("start", start).param("endExclusive", endExclusive)
+                .query(Long.class).single());
+
+        List<TaskProjection> rows = db.sql("""
+                SELECT t.id, t.title, t.detail, t.priority, t.start_at, t.due_at, t.status,
+                       t.creator_id, t.created_at, t.completed_at, t.revision, t.tag_id
+                FROM tasks t
+                WHERE t.deleted = FALSE
+                  AND COALESCE(t.start_at, t.due_at) < :endExclusive
+                  AND t.due_at >= :start
+                  AND EXISTS (SELECT 1 FROM task_owners o WHERE o.task_id = t.id AND o.user_id = :actor)
+                ORDER BY COALESCE(t.start_at, t.due_at) ASC, t.due_at ASC, t.id ASC
+                LIMIT :limit OFFSET :offset
+                """)
+                .param("actor", user.getId()).param("start", start).param("endExclusive", endExclusive)
+                .param("limit", s).param("offset", (p - 1) * s)
+                .query(this::mapProjection).list();
+
+        List<Map<String, Object>> items = hydrateTaskMaps(rows, true);
+        int totalPages = (int) Math.max(1, (total + s - 1) / s);
+        return Map.of("items", items, "total", total, "page", p, "size", s, "totalPages", totalPages);
+    }
+
+    /** 任务列表服务端分页检索。 */
+    public Map<String, Object> searchTasks(User user, String scope, String status, String priority, String q, int page, int size) {
+        int p = Math.max(1, page);
+        int s = Math.max(1, Math.min(100, size));
+        LocalDateTime now = LocalDateTime.now(businessClock);
+        StringBuilder where = new StringBuilder(" WHERE t.deleted = FALSE");
+        appendVisibleTaskClause(where, user);
+
+        if ("mine".equalsIgnoreCase(scope)) {
+            where.append(" AND EXISTS (SELECT 1 FROM task_owners om WHERE om.task_id = t.id AND om.user_id = :actor)");
+        }
+        String normalizedStatus = status == null ? "" : status.trim().toLowerCase(Locale.ROOT);
+        if ("overdue".equals(normalizedStatus)) {
+            where.append(" AND t.status <> 'DONE' AND t.due_at < :now");
+        } else if ("unfinished".equals(normalizedStatus)) {
+            where.append(" AND t.status <> 'DONE'");
+        } else if ("todo".equals(normalizedStatus) || "doing".equals(normalizedStatus) || "done".equals(normalizedStatus)) {
+            where.append(" AND t.status = :status");
+        }
+        String normalizedPriority = priority == null ? "" : priority.trim().toLowerCase(Locale.ROOT);
+        if ("high".equals(normalizedPriority) || "medium".equals(normalizedPriority) || "low".equals(normalizedPriority)) {
+            where.append(" AND t.priority = :priority");
+        }
+        String kw = q == null ? "" : q.trim().toLowerCase(Locale.ROOT);
+        if (!kw.isEmpty()) {
+            where.append(" AND (LOWER(t.title) LIKE :kw")
+                    .append(" OR LOWER(COALESCE(t.detail, '')) LIKE :kw")
+                    .append(" OR EXISTS (SELECT 1 FROM task_owners ok JOIN users uk ON uk.id = ok.user_id")
+                    .append(" WHERE ok.task_id = t.id AND LOWER(uk.name) LIKE :kw))");
+        }
+
+        var countSpec = bindVisibleParams(db.sql("SELECT COUNT(*) FROM tasks t" + where), user);
+        var listSpec = bindVisibleParams(db.sql("""
+                SELECT t.id, t.title, t.detail, t.priority, t.start_at, t.due_at, t.status,
+                       t.creator_id, t.created_at, t.completed_at, t.revision, t.tag_id
+                FROM tasks t""" + where + " ORDER BY t.due_at ASC, t.id ASC LIMIT :limit OFFSET :offset"), user)
+                .param("limit", s).param("offset", (p - 1) * s);
+
+        if ("mine".equalsIgnoreCase(scope) && user.isGlobal()) {
+            countSpec = countSpec.param("actor", user.getId());
+            listSpec = listSpec.param("actor", user.getId());
+        }
+        if ("overdue".equals(normalizedStatus)) {
+            countSpec = countSpec.param("now", now);
+            listSpec = listSpec.param("now", now);
+        } else if ("todo".equals(normalizedStatus) || "doing".equals(normalizedStatus) || "done".equals(normalizedStatus)) {
+            countSpec = countSpec.param("status", normalizedStatus.toUpperCase(Locale.ROOT));
+            listSpec = listSpec.param("status", normalizedStatus.toUpperCase(Locale.ROOT));
+        }
+        if ("high".equals(normalizedPriority) || "medium".equals(normalizedPriority) || "low".equals(normalizedPriority)) {
+            countSpec = countSpec.param("priority", normalizedPriority.toUpperCase(Locale.ROOT));
+            listSpec = listSpec.param("priority", normalizedPriority.toUpperCase(Locale.ROOT));
+        }
+        if (!kw.isEmpty()) {
+            String like = "%" + kw + "%";
+            countSpec = countSpec.param("kw", like);
+            listSpec = listSpec.param("kw", like);
+        }
+
+        long total = countOrZero(countSpec.query(Long.class).single());
+        List<TaskProjection> rows = listSpec.query(this::mapProjection).list();
+        List<Map<String, Object>> items = hydrateTaskMaps(rows, false);
+        int totalPages = (int) Math.max(1, (total + s - 1) / s);
+        return Map.of("items", items, "total", total, "page", p, "size", s, "totalPages", totalPages);
+    }
+
+    private long countVisibleTasks(User user) {
+        StringBuilder where = new StringBuilder(" WHERE t.deleted = FALSE");
+        appendVisibleTaskClause(where, user);
+        return countOrZero(bindVisibleParams(db.sql("SELECT COUNT(*) FROM tasks t" + where), user).query(Long.class).single());
+    }
+
+    private void appendVisibleTaskClause(StringBuilder where, User user) {
+        if (user.isGlobal()) return;
+        if (user.isManager()) {
+            where.append(" AND (t.creator_id = :actor OR EXISTS (")
+                    .append("SELECT 1 FROM task_owners o JOIN users u ON u.id = o.user_id ")
+                    .append("WHERE o.task_id = t.id AND (o.user_id = :actor OR (u.department = :department ")
+                    .append("AND (:departmentManager = TRUE OR (:teamLead = TRUE AND u.role = 'EMPLOYEE'))))))");
+        } else {
+            where.append(" AND (t.creator_id = :actor OR EXISTS (")
+                    .append("SELECT 1 FROM task_owners o WHERE o.task_id = t.id AND o.user_id = :actor))");
+        }
+    }
+
+    private JdbcClient.StatementSpec bindVisibleParams(JdbcClient.StatementSpec spec, User user) {
+        if (user.isGlobal()) return spec;
+        spec = spec.param("actor", user.getId());
+        if (user.isManager()) {
+            spec = spec.param("department", user.getDepartment())
+                    .param("departmentManager", user.getRole() == User.Role.DEPT_MANAGER)
+                    .param("teamLead", user.getRole() == User.Role.TEAM_LEAD);
+        }
+        return spec;
+    }
+
+    private record TaskProjection(String id, String title, String detail, String priority,
+                                  LocalDateTime startAt, LocalDateTime dueAt, String status,
+                                  String creatorId, LocalDateTime createdAt, LocalDateTime completedAt,
+                                  int revision, String tagId) {}
+
+    private TaskProjection mapProjection(java.sql.ResultSet rs, int rowNum) throws java.sql.SQLException {
+        return new TaskProjection(
+                rs.getString("id"),
+                rs.getString("title"),
+                rs.getString("detail"),
+                rs.getString("priority"),
+                toLocalDateTime(rs.getTimestamp("start_at")),
+                toLocalDateTime(rs.getTimestamp("due_at")),
+                rs.getString("status"),
+                rs.getString("creator_id"),
+                toLocalDateTime(rs.getTimestamp("created_at")),
+                toLocalDateTime(rs.getTimestamp("completed_at")),
+                rs.getInt("revision"),
+                rs.getString("tag_id")
+        );
+    }
+
+    private static LocalDateTime toLocalDateTime(Timestamp ts) {
+        return ts == null ? null : ts.toLocalDateTime();
+    }
+
+    private static long countOrZero(Long val) {
+        return val == null ? 0L : val;
+    }
+
+    private Map<String, List<String>> loadOwnerIds(Collection<String> taskIds) {
+        Map<String, List<String>> map = new HashMap<>();
+        if (taskIds == null || taskIds.isEmpty()) return map;
+        List<String> idList = new ArrayList<>(new LinkedHashSet<>(taskIds));
+        for (int i = 0; i < idList.size(); i += 500) {
+            List<String> slice = idList.subList(i, Math.min(i + 500, idList.size()));
+            db.sql("SELECT o.task_id, o.user_id FROM task_owners o WHERE o.task_id IN (:ids) ORDER BY o.user_id")
+                    .param("ids", slice)
+                    .query((rs, row) -> {
+                        map.computeIfAbsent(rs.getString("task_id"), k -> new ArrayList<>()).add(rs.getString("user_id"));
+                        return null;
+                    }).list();
+        }
+        return map;
+    }
+
+    private List<Map<String, Object>> hydrateTaskMaps(List<TaskProjection> rows, boolean calendarOnly) {
+        if (rows.isEmpty()) return List.of();
+        List<String> taskIds = rows.stream().map(TaskProjection::id).toList();
+        Map<String, List<String>> ownerIdsByTask = loadOwnerIds(taskIds);
+        Set<String> userIds = new LinkedHashSet<>();
+        for (TaskProjection row : rows) {
+            if (row.creatorId() != null) userIds.add(row.creatorId());
+            userIds.addAll(ownerIdsByTask.getOrDefault(row.id(), List.of()));
+        }
+        Map<String, String> userNames = new HashMap<>();
+        if (!userIds.isEmpty()) {
+            userRepository.findAllById(userIds).forEach(u -> userNames.put(u.getId(), u.getName()));
+        }
+        List<Map<String, Object>> result = new ArrayList<>(rows.size());
+        for (TaskProjection row : rows) {
+            List<String> owners = ownerIdsByTask.getOrDefault(row.id(), List.of());
+            if (calendarOnly) {
+                result.add(toCalendarProjectionMap(row, owners));
+            } else {
+                Map<String, Object> m = new HashMap<>();
+                m.put("id", row.id());
+                m.put("title", row.title());
+                m.put("detail", row.detail());
+                m.put("priority", row.priority().toLowerCase(Locale.ROOT));
+                LocalDateTime start = row.startAt() != null ? row.startAt() : row.dueAt();
+                m.put("startAt", start.toString().substring(0, 16));
+                m.put("dueAt", row.dueAt().toString().substring(0, 16));
+                m.put("status", row.status().toLowerCase(Locale.ROOT));
+                m.put("creator", row.creatorId());
+                m.put("createdAt", row.createdAt() != null ? row.createdAt().toString() : null);
+                m.put("completedAt", row.completedAt() != null ? row.completedAt().toString() : null);
+                m.put("revision", row.revision());
+                m.put("tagId", row.tagId());
+                m.put("owners", owners);
+                m.put("ownerNames", owners.stream().map(id -> userNames.getOrDefault(id, id)).toList());
+                m.put("creatorName", userNames.getOrDefault(row.creatorId(), row.creatorId()));
+                result.add(m);
+            }
+        }
+        return result;
+    }
+
+    private Map<String, Object> toCalendarProjectionMap(TaskProjection row, List<String> owners) {
+        Map<String, Object> m = new HashMap<>();
+        m.put("id", row.id());
+        m.put("title", row.title());
+        m.put("priority", row.priority().toLowerCase(Locale.ROOT));
+        LocalDateTime start = row.startAt() != null ? row.startAt() : row.dueAt();
+        m.put("startAt", start.toString().substring(0, 16));
+        m.put("dueAt", row.dueAt().toString().substring(0, 16));
+        m.put("status", row.status().toLowerCase(Locale.ROOT));
+        m.put("creator", row.creatorId());
+        m.put("completedAt", row.completedAt() != null ? row.completedAt().toString() : null);
+        m.put("revision", row.revision());
+        m.put("tagId", row.tagId());
+        m.put("owners", owners);
+        return m;
+    }
+
     public Task getTask(String taskId) {
         return taskRepository.findById(taskId).filter(t -> !t.getDeleted()).orElse(null);
     }
@@ -137,8 +489,9 @@ public class TaskService {
     public List<User> getDirectReviewers(User proposer) {
         if (proposer == null || !proposer.isOrganizationMember()) return List.of();
         if (proposer.getDirectReviewerId() != null) {
-            return userRepository.findById(proposer.getDirectReviewerId())
-                    .filter(reviewer -> UserService.eligibleDirectReviewer(proposer, reviewer)).stream().toList();
+            User reviewer = userRepository.findById(proposer.getDirectReviewerId()).orElse(null);
+            if (UserService.eligibleDirectReviewer(proposer, reviewer)) return List.of(reviewer);
+            // 兼容升级前留存的失效指定关系，仍由下方组织规则决定候选人。
         }
         List<User> members = userRepository.findAll().stream()
                 .filter(User::isOrganizationMember)

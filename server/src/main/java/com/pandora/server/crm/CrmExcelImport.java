@@ -110,7 +110,7 @@ public class CrmExcelImport {
             Map.entry("已收款", RevenueStatus.RECEIVED),
             Map.entry("已退款", RevenueStatus.REFUNDED),
             Map.entry("全额退款", RevenueStatus.REFUNDED),
-            Map.entry("部分退款", RevenueStatus.REFUNDED),
+            Map.entry("部分退款", RevenueStatus.REVIEW),
             Map.entry("退款成功", RevenueStatus.REFUNDED),
             Map.entry("退款完成", RevenueStatus.REFUNDED)
     );
@@ -173,7 +173,7 @@ public class CrmExcelImport {
     }
 
     public ImportResult importFile(Actor actor, byte[] data, String fileName, String sourceOverride) {
-        actor.requireManagement();
+        actor.require(Permission.MALL_IMPORT);
         String source = (sourceOverride != null && !sourceOverride.isBlank())
                 ? sourceOverride
                 : (syncProperties != null && !syncProperties.getSource().isBlank() ? syncProperties.getSource() : "mall");

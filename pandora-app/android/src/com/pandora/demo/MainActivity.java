@@ -4,10 +4,16 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.ActivityNotFoundException;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.net.Uri;
+import android.view.DisplayCutout;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
@@ -15,6 +21,7 @@ import android.webkit.WebViewClient;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.ValueCallback;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
@@ -39,22 +46,75 @@ public final class MainActivity extends Activity {
     // Generated from the build configuration; release builds require HTTPS.
     private static final String API_BASE = BuildConfig.API_BASE;
 
+    private int systemBarHeight(String name, int fallback) {
+        int resource = getResources().getIdentifier(name, "dimen", "android");
+        return resource == 0 ? fallback : getResources().getDimensionPixelSize(resource);
+    }
+
     @Override public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        getWindow().setStatusBarColor(Color.rgb(247, 249, 246));
+        if (!BuildConfig.ALLOW_SCREEN_CAPTURE) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
+        final int pageBackground = Color.rgb(247, 249, 246);
+        getWindow().setStatusBarColor(pageBackground);
         getWindow().setNavigationBarColor(Color.WHITE);
-        // 状态栏使用深色图标，避免浅色背景上看不清时间与电量
-        // 注意：Window.getInsetsController() 在 onCreate 早期可能返回 null，这里改用 decor 视图设置，避免空指针闪退
-        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        // 由根容器处理安全区，避免系统和容器重复预留状态栏高度。
+        int systemUi = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+        } else {
+            systemUi |= View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
+        }
+        getWindow().getDecorView().setSystemUiVisibility(systemUi);
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(pageBackground);
         web = new WebView(this);
-        web.setBackgroundColor(Color.rgb(247, 249, 246));
-        // Android 15 起强制 edge-to-edge，WebView 不支持 env(safe-area-inset-*)，
-        // 这里直接按系统资源读取状态栏/导航栏高度给 WebView 加内边距，避免内容被系统栏遮挡
-        int density = Math.max(1, getResources().getDisplayMetrics().densityDpi / 160);
-        int topInset = systemBarHeight("status_bar_height", 24 * density) + 8 * density;
-        int bottomInset = systemBarHeight("navigation_bar_height", 0) + 4 * density;
-        web.setPadding(0, topInset, 0, bottomInset);
-        setContentView(web);
+        web.setBackgroundColor(pageBackground);
+        root.addView(web, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        final float density = getResources().getDisplayMetrics().density;
+        final int statusBarHeight = systemBarHeight("status_bar_height", Math.round(24 * density));
+        final int extraTop = Math.round(10 * density);
+        final int extraBottom = Math.round(4 * density);
+        root.setPadding(0, statusBarHeight + extraTop, 0, extraBottom);
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets bars = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                view.setPadding(bars.left, Math.max(bars.top, statusBarHeight) + extraTop,
+                        bars.right, bars.bottom + extraBottom);
+                return WindowInsets.CONSUMED;
+            }
+            int left = insets.getSystemWindowInsetLeft();
+            int top = insets.getSystemWindowInsetTop();
+            int right = insets.getSystemWindowInsetRight();
+            int bottom = insets.getSystemWindowInsetBottom();
+            if (Build.VERSION.SDK_INT >= 28) {
+                DisplayCutout cutout = insets.getDisplayCutout();
+                if (cutout != null) {
+                    left = Math.max(left, cutout.getSafeInsetLeft());
+                    top = Math.max(top, cutout.getSafeInsetTop());
+                    right = Math.max(right, cutout.getSafeInsetRight());
+                    bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+                }
+                insets = insets.consumeDisplayCutout();
+            }
+            view.setPadding(left, Math.max(top, statusBarHeight) + extraTop, right, bottom + extraBottom);
+            return insets.consumeSystemWindowInsets();
+        });
+        setContentView(root);
+        root.requestApplyInsets();
+        if (Build.VERSION.SDK_INT >= 33) {
+            String perm = "android.permission.POST_NOTIFICATIONS";
+            if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED
+                    && !getSharedPreferences("pandora_prefs", MODE_PRIVATE).getBoolean("notif_prompted", false)) {
+                getSharedPreferences("pandora_prefs", MODE_PRIVATE).edit().putBoolean("notif_prompted", true).apply();
+                requestPermissions(new String[]{perm}, 103);
+            }
+        }
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -143,17 +203,6 @@ public final class MainActivity extends Activity {
     }
     private String apiOrigin() { Uri api = Uri.parse(API_BASE); return api.getScheme() + "://" + api.getAuthority(); }
     private boolean isLocal(Uri url) { return "https".equals(url.getScheme()) && ORIGIN.equals(url.getHost()) && (url.getPort() == -1 || url.getPort() == 443); }
-    /** 读取系统栏高度，取不到时使用兜底值 */
-    private int systemBarHeight(String name, int fallback) {
-        try {
-            int resId = getResources().getIdentifier(name, "dimen", "android");
-            if (resId > 0) {
-                int value = getResources().getDimensionPixelSize(resId);
-                if (value > 0) return value;
-            }
-        } catch (Exception ignored) { }
-        return fallback;
-    }
     private WebResourceResponse response(int status, String reason, String mime, String text) {
         return new WebResourceResponse(mime, "UTF-8", status, reason, new HashMap<>(), new ByteArrayInputStream(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
     }

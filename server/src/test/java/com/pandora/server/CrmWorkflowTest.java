@@ -106,12 +106,18 @@ class CrmWorkflowTest {
         assign("crm-fin", List.of("FINANCE"));
         assign("crm-hr", List.of("HR"));
         var paths = Map.of(
-                "/api/crm/customers", "crm-ops", "/api/crm/business", "crm-ops", APP + "/employees", "crm-ops",
-                "/api/crm/revenue/business", "crm-fin", "/api/crm/staff", "crm-hr", "/api/crm/contracts/expiring", "crm-hr",
-                "/api/crm/store/sync", "", APP + "/customer-owners", "", "/api/admin/crm/customers", "");
+                "/api/crm/customers", List.of("crm-ops"),
+                "/api/crm/business", List.of("crm-ops"),
+                APP + "/employees", List.of("crm-ops"),
+                "/api/crm/revenue/business", List.of("crm-fin"),
+                "/api/crm/staff", List.of("crm-hr", "crm-dept"),
+                "/api/crm/contracts/expiring", List.of("crm-hr"),
+                "/api/crm/store/sync", List.<String>of(),
+                APP + "/customer-owners", List.of("crm-dept"),
+                "/api/admin/crm/customers", List.<String>of());
         for (var endpoint : paths.entrySet()) {
             for (String account : tokens.keySet()) {
-                boolean allowed = List.of("crm-admin", "crm-founder", endpoint.getValue()).contains(account);
+                boolean allowed = List.of("crm-admin", "crm-founder").contains(account) || endpoint.getValue().contains(account);
                 request("GET", endpoint.getKey(), account, null).andExpect(status().is(allowed ? 200 : 403));
             }
             request("GET", endpoint.getKey(), null, null)
@@ -136,7 +142,7 @@ class CrmWorkflowTest {
                 .andExpect(jsonPath("$.customer.ownerName").value("crm-ops"));
         JsonNode summary = json.readTree(request("GET", "/api/crm/summary/customers", "crm-ops", null)
                 .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8));
-        for (JsonNode row : summary) assertEquals(Set.of("id", "type", "assigned"), row.properties().stream().map(Map.Entry::getKey).collect(java.util.stream.Collectors.toSet()));
+        for (JsonNode row : summary) assertEquals(Set.of("id", "type", "assigned", "department", "tier"), row.properties().stream().map(Map.Entry::getKey).collect(java.util.stream.Collectors.toSet()));
         mvc.perform(get(ownedPath).header("Authorization", bearer("crm-admin"))
                 .header("User-Agent", "PandoraAndroid/0.5.30").header("X-Pandora-App", "true")).andExpect(status().isForbidden());
         request("GET", "/api/crm/customers/" + owned, "crm-admin", null).andExpect(status().isForbidden());
@@ -145,8 +151,11 @@ class CrmWorkflowTest {
         request("GET", hiddenPath, "crm-founder", null).andExpect(status().isOk());
         request("GET", ownedPath, "crm-fin", null).andExpect(status().isForbidden());
         request("GET", "/api/admin/users", "crm-ops", null).andExpect(status().isForbidden());
-        request("PUT", "/api/admin/crm/roles/crm-ops", "crm-founder", Map.of("jobs", List.of("HR")))
+        request("PUT", "/api/admin/crm/roles/crm-ops", "crm-other", Map.of("jobs", List.of("HR")))
                 .andExpect(status().isForbidden());
+        request("PUT", "/api/admin/crm/roles/crm-ops", "crm-founder", Map.of("jobs", List.of("HR")))
+                .andExpect(status().isOk());
+        assign("crm-ops", List.of("OPERATIONS"));
 
         assign("crm-ops", List.of());
         request("GET", ownedPath, "crm-ops", null).andExpect(status().isForbidden());
@@ -187,13 +196,15 @@ class CrmWorkflowTest {
         request("GET", APP + "/business/" + businessId, "crm-other", null).andExpect(status().isForbidden());
         request("GET", "/api/crm/revenue/business", "crm-fin", null)
                 .andExpect(jsonPath("$[0].customerName").doesNotExist())
-                .andExpect(jsonPath("$[0].businessNumber").value(org.hamcrest.Matchers.startsWith("YW-")));
+                .andExpect(jsonPath("$[0].businessNumber").value(org.hamcrest.Matchers.startsWith("SX-")));
         assertNotEquals(new com.pandora.server.crm.CrmData.RevenueBusiness("crm-business-1", null, today).getBusinessNumber(),
                 new com.pandora.server.crm.CrmData.RevenueBusiness("crm-business-2", null, today).getBusinessNumber());
-        for (var entry : List.of(Map.entry("RECEIVED", "125.75"), Map.entry("REFUNDED", "25.25"), Map.entry("PENDING", "19.99"))) {
-            id("POST", "/api/crm/revenue", "crm-fin", Map.of("businessId", businessId, "entryDate", today,
-                    "amount", entry.getValue(), "status", entry.getKey()));
-        }
+        String receipt = id("POST", "/api/crm/revenue", "crm-fin", Map.of("businessId", businessId,
+                "entryDate", today, "amount", "125.75", "status", "RECEIVED"));
+        id("POST", "/api/crm/revenue", "crm-fin", Map.of("originalRevenueId", receipt, "refundReason", "退差价",
+                "entryDate", today, "amount", "25.25", "status", "REFUNDED"));
+        id("POST", "/api/crm/revenue", "crm-fin", Map.of("businessId", businessId,
+                "entryDate", today, "amount", "19.99", "status", "PENDING"));
         String report = "/api/crm/revenue?from=" + today + "&to=" + today;
         request("GET", report, "crm-ops", null).andExpect(status().isForbidden());
         JsonNode visitTotals = totals(report, "crm-fin", "BUSINESS_VISIT");
@@ -214,7 +225,12 @@ class CrmWorkflowTest {
                 .file(new MockMultipartFile("file", "劳动合同.pdf", "application/pdf", pdf))
                 .header("Authorization", "Bearer " + tokens.get("crm-hr"))).andExpect(status().isOk());
         request("GET", file, "crm-fin", null).andExpect(status().isForbidden());
-        request("GET", file, "crm-hr", null).andExpect(header().string("Cache-Control", "no-store"))
+        var download = request("GET", file, "crm-hr", null)
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.request().asyncStarted())
+                .andReturn();
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch(download))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(content().bytes(pdf));
         request("GET", "/api/crm/contracts/expiring", "crm-hr", null)
                 .andExpect(jsonPath("$[?(@.id == '" + contract + "')]").isNotEmpty());
@@ -227,7 +243,7 @@ class CrmWorkflowTest {
         String opsJson = request("GET", "/api/admin/operations", "crm-admin", null)
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
         assertTrue(opsJson.contains("新建客户档案"));
-        assertTrue(opsJson.contains("新建业务记录"));
+        assertTrue(opsJson.contains("登记服务事项"));
         assertTrue(opsJson.contains("登记营收记录"));
         assertTrue(opsJson.contains("维护员工档案"));
         assertTrue(opsJson.contains("登记劳动合同"));
@@ -337,6 +353,8 @@ class CrmWorkflowTest {
                 .andExpect(jsonPath("$.membersCreated").value(1));
         request("GET", APP + "/customers/" + existing, "crm-admin", null)
                 .andExpect(jsonPath("$.memberships[0].notes").value("匹配备注"))
+                .andExpect(jsonPath("$.memberships[0].activityCount").value(org.hamcrest.Matchers.nullValue()));
+        request("GET", APP + "/customers/" + existing, "crm-founder", null)
                 .andExpect(jsonPath("$.memberships[0].activityCount").value(3));
 
         // Invalid payload, >20 MiB payload, formula cell, duplicate orderNo, >20,000 rows
@@ -473,11 +491,19 @@ class CrmWorkflowTest {
         request("GET", "/api/crm/revenue?from=" + today + "&to=" + today, "crm-fin", null)
                 .andExpect(jsonPath("$.entries[?(@.referenceNo == 'BANK-2026-09')]").isNotEmpty());
 
-        // 3. Disabling user who owns CRM customers is blocked unless forceDisable=true
-        request("PUT", "/api/admin/users/crm-ops", "crm-admin", Map.of(
-                "name", "crm-ops", "phone", "13900009901", "department", "市场部", "role", "EMPLOYEE", "enabled", false))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value(org.hamcrest.Matchers.containsString("CRM 客户")));
+        // 3. Disabling user who holds customer grants is no longer blocked and cleans up CRM grants + JWT
+        User tempUser = new User();
+        tempUser.setId("crm-temp-offboard");
+        tempUser.setName("crm-temp-offboard");
+        tempUser.setDepartment("市场部");
+        tempUser.setRole(User.Role.EMPLOYEE);
+        tempUser.setPasswordHash(passwords.encode("temp-pass-123"));
+        users.saveAndFlush(tempUser);
+        assign("crm-temp-offboard", List.of("OPERATIONS"));
+        customer("即将交接客户", "crm-temp-offboard");
+        request("PUT", "/api/admin/users/crm-temp-offboard", "crm-admin", Map.of(
+                "name", "crm-temp-offboard", "phone", "13900009901", "department", "市场部", "role", "EMPLOYEE", "enabled", false))
+                .andExpect(status().isOk());
 
         // 4. Denied CRM path returns distinct 403 message (not admin-only message)
         request("POST", "/api/crm/store/import", "crm-admin", Map.of())

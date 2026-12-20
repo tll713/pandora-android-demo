@@ -179,25 +179,38 @@ class CrmPhase2WorkflowTest {
 
     @Test
     void teamScopedVisibilityAndConfidentialIsolationAndDuplicateCheckAndMerge() throws Exception {
+        // Grant CONFIDENTIAL_CUSTOMER_VIEW(ASSIGNED) to p2-emp1 only
+        req("PUT", "/api/crm/permissions/p2-emp1", "p2-admin", Map.of(
+                "grants", List.of(
+                        Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "ASSIGNED"),
+                        Map.of("permission", "CONFIDENTIAL_CUSTOMER_VIEW", "dataScope", "ASSIGNED"),
+                        Map.of("permission", "SERVICE_ITEM_MANAGE", "dataScope", "ASSIGNED"),
+                        Map.of("permission", "MALL_ORDER_VIEW", "dataScope", "ASSIGNED")
+                ))).andExpect(status().isOk());
         String normalEmp1 = createCustomer("p2-emp1", "普通客户甲", "13711112222", "明朗科技", "NORMAL", "p2-emp1");
         String secretEmp1 = createCustomer("p2-emp1", "机密大客户乙", "13711113333", "隐秘资本", "CONFIDENTIAL", "p2-emp1");
         String deptOwn = createCustomer("p2-dept", "部门经理自建客户", "13711114444", "星光集团", "VIP", "p2-dept");
         String otherDeptCust = createCustomer("p2-other-dept", "跨部门客户", "13711115555", "跨区贸易", "NORMAL", "p2-other-dept");
 
-        // Dept manager sees dept employee's normal customer + own customer, NOT employee's CONFIDENTIAL, NOT other dept
+        // Dept manager (DEPARTMENT scope) sees dept customers (normalEmp1 + deptOwn), NOT secretEmp1, NOT otherDeptCust
         Set<String> deptVisible = ids(req("GET", APP + "/customers", "p2-dept", null));
         assertTrue(deptVisible.contains(normalEmp1));
         assertTrue(deptVisible.contains(deptOwn));
         assertFalse(deptVisible.contains(secretEmp1));
         assertFalse(deptVisible.contains(otherDeptCust));
 
-        // Team lead sees dept EMPLOYEE's normal customer, NOT CONFIDENTIAL, NOT dept manager's customer
+        // Team lead with DEPARTMENT scope also sees same-dept non-confidential customers, NOT CONFIDENTIAL
         Set<String> leadVisible = ids(req("GET", APP + "/customers", "p2-lead", null));
         assertTrue(leadVisible.contains(normalEmp1));
         assertFalse(leadVisible.contains(secretEmp1));
-        assertFalse(leadVisible.contains(deptOwn));
+        assertFalse(leadVisible.contains(otherDeptCust));
 
-        // Direct owner still sees own CONFIDENTIAL customer
+        // Assigned employee (p2-emp2) does NOT see other employee's customers without explicit grant
+        Set<String> emp2Visible = ids(req("GET", APP + "/customers", "p2-emp2", null));
+        assertFalse(emp2Visible.contains(normalEmp1));
+        assertFalse(emp2Visible.contains(deptOwn));
+
+        // Direct owner with CONFIDENTIAL_CUSTOMER_VIEW still sees own CONFIDENTIAL customer
         Set<String> emp1Visible = ids(req("GET", APP + "/customers", "p2-emp1", null));
         assertTrue(emp1Visible.contains(secretEmp1));
 
@@ -425,15 +438,17 @@ class CrmPhase2WorkflowTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.ordersCreated").value(1));
 
-        // Controlled revenue delete: create received + refund, deleting received blocked until refund deleted
+        // Controlled revenue delete: create received + refund, both confirmed entries are immutable
         String biz = createBusiness("p2-admin", existingCust, "BUSINESS_VISIT", "企业参访专场", "COMPLETED", "p2-emp1", List.of("p2-plain"));
         String recId = id("POST", "/api/crm/revenue", "p2-admin", Map.of(
                 "businessId", biz, "entryDate", today.toString(), "amount", 5000, "status", "RECEIVED", "referenceNo", "REV-1"));
         String refId = id("POST", "/api/crm/revenue", "p2-admin", Map.of(
-                "businessId", biz, "entryDate", today.toString(), "amount", 1000, "status", "REFUNDED", "referenceNo", "REF-1"));
+                "businessId", biz, "entryDate", today.toString(), "amount", 1000, "status", "REFUNDED", "referenceNo", "REF-1", "originalRevenueId", recId, "refundReason", "客户取消"));
         req("DELETE", "/api/crm/revenue/" + recId, "p2-admin", null).andExpect(status().isBadRequest());
-        req("DELETE", "/api/crm/revenue/" + refId, "p2-admin", null).andExpect(status().isNoContent());
-        req("DELETE", "/api/crm/revenue/" + recId, "p2-admin", null).andExpect(status().isNoContent());
+        req("DELETE", "/api/crm/revenue/" + refId, "p2-admin", null).andExpect(status().isBadRequest());
+        String pending = id("POST", "/api/crm/revenue", "p2-admin", Map.of(
+                "businessId", biz, "entryDate", today.toString(), "amount", 100, "status", "PENDING"));
+        req("DELETE", "/api/crm/revenue/" + pending, "p2-admin", null).andExpect(status().isNoContent());
 
         // Staff hiredOn, contract renew + supplementary attachment + controlled delete
         req("PUT", "/api/crm/staff/p2-plain", "p2-admin", Map.of(

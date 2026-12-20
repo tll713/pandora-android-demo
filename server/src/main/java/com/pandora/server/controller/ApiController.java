@@ -2,6 +2,8 @@ package com.pandora.server.controller;
 
 import com.pandora.server.model.*;
 import com.pandora.server.service.*;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -12,6 +14,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.web.bind.annotation.*;
 
 import java.time.LocalDate;
+import java.time.YearMonth;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -38,6 +41,7 @@ public class ApiController {
     private final NotificationService notificationService;
     private final WriteReceiptService writeReceipts;
     private final LoginProtection loginProtection;
+    private final NotificationStreamRegistry streamRegistry;
 
     public ApiController(AuthService authService, UserService userService, TaskService taskService,
                          LogService logService, AnnouncementService announcementService, HighlightService highlightService,
@@ -51,6 +55,26 @@ public class ApiController {
                          com.pandora.server.repository.LogCommentRepository logCommentRepository,
                          TodoService todoService, OperationLogService operationLogService, NotificationService notificationService,
                          WriteReceiptService writeReceipts, LoginProtection loginProtection) {
+        this(authService, userService, taskService, logService, announcementService, highlightService,
+                userRepository, taskRepository, taskOwnerRepository, taskHistoryRepository, changeRequestRepository,
+                workLogRepository, tagRepository, logCommentRepository, todoService, operationLogService,
+                notificationService, writeReceipts, loginProtection, null);
+    }
+
+    @Autowired
+    public ApiController(AuthService authService, UserService userService, TaskService taskService,
+                         LogService logService, AnnouncementService announcementService, HighlightService highlightService,
+                         com.pandora.server.repository.UserRepository userRepository,
+                         com.pandora.server.repository.TaskRepository taskRepository,
+                         com.pandora.server.repository.TaskOwnerRepository taskOwnerRepository,
+                         com.pandora.server.repository.TaskHistoryRepository taskHistoryRepository,
+                         com.pandora.server.repository.ChangeRequestRepository changeRequestRepository,
+                         com.pandora.server.repository.WorkLogRepository workLogRepository,
+                         com.pandora.server.repository.TagRepository tagRepository,
+                         com.pandora.server.repository.LogCommentRepository logCommentRepository,
+                         TodoService todoService, OperationLogService operationLogService, NotificationService notificationService,
+                         WriteReceiptService writeReceipts, LoginProtection loginProtection,
+                         @Autowired(required = false) NotificationStreamRegistry streamRegistry) {
         this.authService = authService;
         this.userService = userService;
         this.taskService = taskService;
@@ -70,6 +94,7 @@ public class ApiController {
         this.notificationService = notificationService;
         this.writeReceipts = writeReceipts;
         this.loginProtection = loginProtection;
+        this.streamRegistry = streamRegistry;
     }
 
     /** 记录操作流水，失败不影响主流程。 */
@@ -213,16 +238,22 @@ public class ApiController {
                 .collect(Collectors.toMap(User::getId, User::getName));
         Map<String, Object> db = new HashMap<>();
         db.put("calendarRangeApi", true);
+        db.put("calendarMonthSummaryApi", true);
+        db.put("taskSearchApi", true);
+        db.put("notificationReadApi", true);
+        db.put("notificationStreamApi", streamRegistry != null);
         if (currentVersion != null) db.put("taskVersion", currentVersion);
         if (tasks != null) {
             db.put("tasks", tasks.stream().map(task -> taskToMap(task, userNames, false)).collect(Collectors.toList()));
+        } else if (!includeTasks) {
+            db.put("taskSummary", taskService.getWorkspaceTaskSummary(user));
         }
         if (compact) db.put("logSearchApi", true);
         db.put("logs", logs.stream().map(log -> compact ? logSummary(log) : logToMap(log, userNames)).toList());
         db.put("requests", requests.stream().map(req -> requestToMap(req, userNames)).collect(Collectors.toList()));
         db.put("announcements", List.of());
         db.put("highlights", highlightService.visibleTo(user, tasks));
-        db.put("notifications", notificationService.listOwn(user.getId()));
+        db.put("notifications", notificationService.listOwn(user.getId()).stream().map(notificationService::toMap).toList());
         db.put("pins", Map.of(user.getId(), pins));
         db.put("members", visibleUsers.stream().map(this::userToMap).collect(Collectors.toList()));
         db.put("allowedAssignees", allowedAssignees.stream().map(this::userToMap).collect(Collectors.toList()));
@@ -241,12 +272,51 @@ public class ApiController {
     public ResponseEntity<?> directory(@AuthenticationPrincipal UserDetails ud) {
         if (ud == null) return ResponseEntity.status(401).body(Map.of("error", "未登录"));
         User viewer = userRepository.findById(ud.getUsername()).orElseThrow();
+        boolean hidePhone = viewer.isShareholder();
         return ResponseEntity.ok(taskService.getDirectoryMembers(viewer).stream().map(member -> {
             Map<String, Object> contact = userToMap(member);
-            contact.put("phone", member.getPhone());
-            contact.put("avatarData", member.getAvatarData());
+            contact.put("phone", hidePhone ? null : member.getPhone());
             return contact;
         }).collect(Collectors.toList()));
+    }
+
+    @PostMapping("/notifications/read")
+    public ResponseEntity<?> markNotificationsRead(@AuthenticationPrincipal UserDetails ud,
+                                                 @RequestBody(required = false) Map<String, Object> body) {
+        if (ud == null) return ResponseEntity.status(401).body(Map.of("error", "未登录"));
+        boolean all = body != null && Boolean.TRUE.equals(body.get("all"));
+        List<String> ids = List.of();
+        if (body != null && body.get("ids") instanceof List<?> raw) {
+            ids = raw.stream().filter(String.class::isInstance).map(String.class::cast).toList();
+        }
+        int updated = notificationService.markRead(ud.getUsername(), ids, all);
+        return ResponseEntity.ok(Map.of("updated", updated));
+    }
+
+    @PostMapping("/notifications/stream-ticket")
+    public ResponseEntity<?> notificationStreamTicket(@AuthenticationPrincipal UserDetails ud) {
+        if (ud == null) return ResponseEntity.status(401).body(Map.of("error", "未登录"));
+        if (streamRegistry == null) return ResponseEntity.status(503).body(Map.of("error", "实时通知流未启用"));
+        return ResponseEntity.ok()
+                .header(org.springframework.http.HttpHeaders.CACHE_CONTROL, "no-store")
+                .body(Map.of("ticket", streamRegistry.issueTicket(ud.getUsername())));
+    }
+
+    @GetMapping(value = "/notifications/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public org.springframework.web.servlet.mvc.method.annotation.SseEmitter notificationStream(
+            jakarta.servlet.http.HttpServletResponse response,
+            @RequestParam(required = false) String ticket) {
+        if (streamRegistry == null) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE, "实时通知流未启用");
+        }
+        String userId = streamRegistry.consumeTicket(ticket);
+        if (userId == null) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.UNAUTHORIZED, "通知流票据无效或已过期");
+        }
+        response.setHeader(org.springframework.http.HttpHeaders.CACHE_CONTROL, "no-store");
+        return streamRegistry.subscribe(userId);
     }
 
     // ============ 每日事项 ============
@@ -406,6 +476,44 @@ public class ApiController {
         } catch (java.time.DateTimeException | IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", "日期范围无效"));
         }
+    }
+
+    @GetMapping("/calendar/month-summary")
+    public ResponseEntity<?> calendarMonthSummary(@AuthenticationPrincipal UserDetails ud, @RequestParam String month) {
+        if (ud == null) return ResponseEntity.status(401).body(Map.of("error", "未登录"));
+        User user = userRepository.findById(ud.getUsername()).orElseThrow();
+        try {
+            return ResponseEntity.ok(taskService.getMonthSummary(user, YearMonth.parse(month)));
+        } catch (java.time.DateTimeException | IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", "月份格式无效"));
+        }
+    }
+
+    @GetMapping("/calendar/day-tasks")
+    public ResponseEntity<?> calendarDayTasks(@AuthenticationPrincipal UserDetails ud,
+                                              @RequestParam String date,
+                                              @RequestParam(defaultValue = "1") int page,
+                                              @RequestParam(defaultValue = "20") int size) {
+        if (ud == null) return ResponseEntity.status(401).body(Map.of("error", "未登录"));
+        User user = userRepository.findById(ud.getUsername()).orElseThrow();
+        try {
+            return ResponseEntity.ok(taskService.getDayTasksPage(user, LocalDate.parse(date), page, size));
+        } catch (java.time.DateTimeException | IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", "日期无效"));
+        }
+    }
+
+    @GetMapping("/tasks/search")
+    public ResponseEntity<?> searchTasks(@AuthenticationPrincipal UserDetails ud,
+                                         @RequestParam(required = false) String scope,
+                                         @RequestParam(required = false) String status,
+                                         @RequestParam(required = false) String priority,
+                                         @RequestParam(required = false) String q,
+                                         @RequestParam(defaultValue = "1") int page,
+                                         @RequestParam(defaultValue = "20") int size) {
+        if (ud == null) return ResponseEntity.status(401).body(Map.of("error", "未登录"));
+        User user = userRepository.findById(ud.getUsername()).orElseThrow();
+        return ResponseEntity.ok(taskService.searchTasks(user, scope, status, priority, q, page, size));
     }
 
     @GetMapping("/tasks/{id}")
@@ -732,11 +840,24 @@ public class ApiController {
             case ADMIN -> "管理员";
             case FOUNDER -> "创始人";
             case SHAREHOLDER -> "股东";
-            case DEPT_MANAGER -> "部门负责人";
+            case PARTNER, OPERATIONS_PARTNER, RESOURCE_PARTNER -> "合伙人";
+            case DEPT_MANAGER -> "部门主管";
             case TEAM_LEAD -> "团队长";
             case EMPLOYEE -> "员工";
         });
         m.put("avatar", u.getAvatar());
+        boolean hasStored = u.getAvatarStorageKey() != null && !u.getAvatarStorageKey().isBlank();
+        boolean hasLegacy = u.getAvatarData() != null && !u.getAvatarData().isBlank();
+        boolean hasAvatar = hasStored || hasLegacy;
+        m.put("hasAvatar", hasAvatar);
+        if (hasAvatar) {
+            String ver = u.getAvatarSha256() != null && u.getAvatarSha256().length() >= 12
+                    ? u.getAvatarSha256().substring(0, 12)
+                    : WriteReceiptService.hash(String.valueOf(u.getAvatarData())).substring(0, 12);
+            m.put("avatarUrl", "/api/files/avatars/" + u.getId() + "?v=" + ver);
+        } else {
+            m.put("avatarUrl", null);
+        }
         m.put("color", u.getColor());
         return m;
     }
@@ -746,7 +867,6 @@ public class ApiController {
         m.put("phone", u.getPhone());
         m.put("gender", u.getGender());
         m.put("idNumber", u.getIdNumber());
-        m.put("avatarData", u.getAvatarData());
         m.put("profileComplete", u.isProfileComplete());
         return m;
     }

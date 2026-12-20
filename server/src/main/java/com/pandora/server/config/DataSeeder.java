@@ -89,7 +89,8 @@ public class DataSeeder implements ApplicationRunner {
         seedDailyPlan();
         seedOperationTrail();
         seedCrmDemo();
-        seedCrmStaff();
+        seedCrmPermissionsAndContracts();
+        seedCrmStaffProfiles();
     }
 
     /** 四个部门各铺一套：每个同事账号每天 3—4 项，其中至少一项是跨天任务。 */
@@ -674,14 +675,14 @@ public class DataSeeder implements ApplicationRunner {
         customer("crm-customer-8", "远航物流", "COMPANY", "010-5321 9987", "远航物流集团",
                 "商城批量采购客户，续约意愿较强。", "lin");
 
-        membership("crm-membership-1", "crm-customer-1", "MALL", "企业会员·金卡", "2026-01-01", "2027-12-31", true);
-        membership("crm-membership-2", "crm-customer-2", "TICKET_ANNUAL", "年度观演卡", "2026-03-01", "2027-02-28", true);
-        membership("crm-membership-3", "crm-customer-3", "SERVICE", "私宴年度服务", "2026-06-01", "2027-05-31", true);
-        membership("crm-membership-4", "crm-customer-5", "TICKET_ANNUAL", "尊享年卡", "2026-01-15", "2027-01-14", true);
-        membership("crm-membership-5", "crm-customer-6", "MALL", "商城银卡", "2026-05-01", "2027-04-30", true);
-        membership("crm-membership-6", "crm-customer-7", "SERVICE", "企业参访服务包", "2026-09-01", "2027-08-31", true);
-        membership("crm-membership-7", "crm-customer-8", "MALL", "商城企业会员", "2026-02-01", "2027-01-31", true);
-        membership("crm-membership-8", "crm-customer-4", "SERVICE", "沙龙与服务包", "2026-10-01", "2027-09-30", true);
+        membership("crm-membership-1", "crm-customer-1", "MALL", "企业会员·金卡", "2026-01-01", "2027-12-31", true, "3600.00", 12, 3);
+        membership("crm-membership-2", "crm-customer-2", "TICKET_ANNUAL", "年度观演卡", "2026-03-01", "2027-02-28", true, "0.00", 0, 0);
+        membership("crm-membership-3", "crm-customer-3", "SERVICE", "私宴年度服务", "2026-06-01", "2027-05-31", true, "0.00", 0, 0);
+        membership("crm-membership-4", "crm-customer-5", "TICKET_ANNUAL", "尊享年卡", "2026-01-15", "2027-01-14", true, "0.00", 0, 0);
+        membership("crm-membership-5", "crm-customer-6", "MALL", "商城银卡", "2026-05-01", "2027-04-30", true, "580.00", 8, 2);
+        membership("crm-membership-6", "crm-customer-7", "SERVICE", "企业参访服务包", "2026-09-01", "2027-08-31", true, "0.00", 0, 0);
+        membership("crm-membership-7", "crm-customer-8", "MALL", "商城企业会员", "2026-02-01", "2027-01-31", true, "1420.00", 15, 4);
+        membership("crm-membership-8", "crm-customer-4", "SERVICE", "沙龙与服务包", "2026-10-01", "2027-09-30", true, "0.00", 0, 0);
 
         entitlement("crm-ent-1", "crm-membership-1", "商城采购额度", 20);
         entitlement("crm-ent-2", "crm-membership-1", "专属客服响应", 12);
@@ -741,31 +742,112 @@ public class DataSeeder implements ApplicationRunner {
                 "2026-11-26", "COMPLETED", "lin", "完成员工福利商城订单交付。",
                 new String[]{"lin", "wang"});
 
-        revenue("crm-revenue-1", "crm-business-1", "2026-11-20", "128000.00", "RECEIVED", "AP-20261120-01");
-        revenue("crm-revenue-2", "crm-business-2", "2026-11-22", "56000.00", "RECEIVED", "TK-20261122-08");
-        revenue("crm-revenue-3", "crm-business-7", "2026-11-18", "23800.00", "RECEIVED", "MALL-20261118-233");
-        revenue("crm-revenue-4", "crm-business-5", "2026-11-25", "6800.00", "PENDING", "SVC-20261125-02");
-        revenue("crm-revenue-5", "crm-business-12", "2026-11-26", "12800.00", "PENDING", "MALL-20261126-310");
-        revenue("crm-revenue-6", "crm-business-2", "2026-11-24", "8000.00", "REFUNDED", "RF-20261124-01");
+        revenue("crm-revenue-1", "crm-business-1", "SERVICE_ITEM", "2026-11-20", "128000.00", "RECEIVED", "AP-20261120-01");
+        revenue("crm-revenue-2", "crm-business-2", "SERVICE_ITEM", "2026-11-22", "56000.00", "RECEIVED", "TK-20261122-08");
+        revenue("crm-revenue-3", "crm-business-7", "MALL_ORDER", "2026-11-18", "23800.00", "RECEIVED", "MALL-20261118-233");
+        revenue("crm-revenue-4", "crm-business-5", "SERVICE_ITEM", "2026-11-25", "6800.00", "PENDING", "SVC-20261125-02");
+        revenue("crm-revenue-5", "crm-business-12", "MALL_ORDER", "2026-11-26", "12800.00", "PENDING", "MALL-20261126-310");
+        revenue("crm-revenue-6", "crm-business-2", "SERVICE_ITEM", "2026-11-24", "8000.00", "REFUNDED", "RF-20261124-01");
+        seedDemoMallOrder("mall", "MALL-20261118-233", "crm-business-7", "crm-revenue-3", "远航物流行政部", "13800138777",
+                "北京市朝阳区建国门外大街18号", "顺丰速运", "SF1029384756", "年度员工福利甄选礼盒 x50", "25220.00", "23800.00",
+                "已完成", "已支付", "2026-11-18 10:15:00");
+        seedDemoMallOrder("mall", "MALL-20261126-310", "crm-business-12", "crm-revenue-5", "青禾教育采购组", "13900139888",
+                "北京市海淀区中关村南大街5号", "京东物流", "JD8837461920", "企业年会定制礼盒 x30", "13500.00", "12800.00",
+                "待付款", "未支付", "2026-11-26 14:30:00");
     }
 
-    /** 二期员工档案演示数据：岗位职责、劳动合同与 CRM 岗位权限。 */
-    private void seedCrmStaff() {
+    /** 预置演示账号员工档案定义（入职日期为演示用示例日期，不用于推断真实工龄）。 */
+    public record DemoStaffProfile(
+            String userId,
+            String expectedName,
+            String expectedDepartment,
+            User.Role expectedRole,
+            String positionName,
+            String duties,
+            LocalDate hiredOn
+    ) {}
+
+    public static final List<DemoStaffProfile> DEMO_STAFF_PROFILES = List.of(
+            new DemoStaffProfile("lin", "林予安", "产品设计部", User.Role.EMPLOYEE,
+                    "业务运营专员", "负责重点客户日常维护、企业参访与活动执行，定期更新客户档案与服务事项。", LocalDate.of(2026, 1, 1)),
+            new DemoStaffProfile("zhao", "赵敏", "市场运营部", User.Role.TEAM_LEAD,
+                    "客户成功主管", "负责会员权益服务、私宴与演出票务事项，统筹客户续约与返还核对。", LocalDate.of(2026, 3, 1)),
+            new DemoStaffProfile("chen", "陈嘉宁", "市场运营部", User.Role.EMPLOYEE,
+                    "商务结算专员", "负责营收台账核对、订单结算与退款跟踪，按月输出营收报表。", LocalDate.of(2026, 2, 1)),
+            new DemoStaffProfile("wu", "吴婷婷", "人力资源部", User.Role.DEPT_MANAGER,
+                    "人力资源主管", "负责入职建号、员工档案、合同协议与到期提醒，组织招聘、培训与员工关系工作。", LocalDate.of(2025, 12, 1)),
+            new DemoStaffProfile("li", "李婉清", "技术研发部", User.Role.DEPT_MANAGER,
+                    "技术负责人", "负责技术方案评审、系统交付与线上稳定性，参与企业参访的技术讲解。", LocalDate.of(2026, 6, 1)),
+            new DemoStaffProfile("founder", "许文清", "管理中心", User.Role.FOUNDER,
+                    "创始人", "制定公司发展方向，审阅经营情况", LocalDate.of(2024, 3, 1)),
+            new DemoStaffProfile("admin", "系统管理员", "管理中心", User.Role.ADMIN,
+                    "系统管理员", "维护账号、权限与系统运行记录", LocalDate.of(2024, 3, 4)),
+            new DemoStaffProfile("manager", "沈知夏", "产品设计部", User.Role.DEPT_MANAGER,
+                    "产品设计部主管", "统筹产品规划、设计评审和跨部门协作", LocalDate.of(2025, 3, 3)),
+            new DemoStaffProfile("zhou", "周一鸣", "产品设计部", User.Role.TEAM_LEAD,
+                    "产品设计组长", "分配设计任务，组织方案评审与交付验收", LocalDate.of(2025, 7, 1)),
+            new DemoStaffProfile("liu", "刘建国", "产品设计部", User.Role.EMPLOYEE,
+                    "产品设计师", "梳理需求，制作原型并跟进交付", LocalDate.of(2026, 4, 1)),
+            new DemoStaffProfile("wang", "王思琪", "产品设计部", User.Role.EMPLOYEE,
+                    "交互设计师", "设计用户流程与交互原型，验证使用体验", LocalDate.of(2026, 5, 6)),
+            new DemoStaffProfile("zhou2", "周明轩", "人力资源部", User.Role.EMPLOYEE,
+                    "人力资源专员", "协助招聘、入职资料整理及员工服务", LocalDate.of(2026, 3, 16)),
+            new DemoStaffProfile("sun", "孙浩然", "市场运营部", User.Role.EMPLOYEE,
+                    "市场运营专员", "协助活动执行、渠道协调和效果统计", LocalDate.of(2026, 4, 13)),
+            new DemoStaffProfile("huang", "黄俊杰", "技术研发部", User.Role.TEAM_LEAD,
+                    "研发组长", "协调研发排期、代码评审与版本发布", LocalDate.of(2026, 6, 8)),
+            new DemoStaffProfile("zhang", "张伟", "技术研发部", User.Role.EMPLOYEE,
+                    "后端开发工程师", "开发和维护业务接口及数据服务", LocalDate.of(2026, 6, 15)),
+            new DemoStaffProfile("yang", "杨紫萱", "技术研发部", User.Role.EMPLOYEE,
+                    "前端开发工程师", "开发管理端与移动端页面，处理兼容性问题", LocalDate.of(2026, 7, 1))
+    );
+
+    /** 二期演示权限与合同初始化：仅在权限、合同与员工档案均为空时执行一次，与档案补录解耦。 */
+    void seedCrmPermissionsAndContracts() {
+        if (tableCount("crm_staff") > 0 || tableCount("crm_contracts") > 0 || tableCount("crm_permission_grants") > 0) return;
+        grantPerm("manager", "CUSTOMER_MANAGE", "DEPARTMENT");
+        grantPerm("manager", "SERVICE_ITEM_MANAGE", "DEPARTMENT");
+        grantPerm("manager", "MALL_ORDER_VIEW", "DEPARTMENT");
+        grantPerm("manager", "REBATE_AMOUNT_VIEW", "DEPARTMENT");
+        grantPerm("lin", "CUSTOMER_MANAGE", "ASSIGNED");
+        grantPerm("lin", "SERVICE_ITEM_MANAGE", "ASSIGNED");
+        grantPerm("lin", "MALL_ORDER_VIEW", "ASSIGNED");
+        grantPerm("zhao", "CUSTOMER_MANAGE", "DEPARTMENT");
+        grantPerm("zhao", "SERVICE_ITEM_MANAGE", "DEPARTMENT");
+        grantPerm("zhao", "MALL_ORDER_VIEW", "DEPARTMENT");
+        grantPerm("zhao", "REBATE_AMOUNT_VIEW", "DEPARTMENT");
+        grantPerm("chen", "FINANCE_VIEW", "ALL");
+        grantPerm("chen", "FINANCE_MANAGE", "ALL");
+        grantPerm("chen", "REBATE_AMOUNT_VIEW", "ALL");
+        grantPerm("wu", "HR_ONBOARDING", "ALL");
+        contract("crm-contract-1", "lin", "LABOR", "劳动合同（2026 年度）", "2026-01-01", "2026-12-15", false, true);
+        contract("crm-contract-2", "zhao", "LABOR", "劳动合同（2026—2027）", "2026-03-01", "2027-02-28", false, true);
+        contract("crm-contract-3", "chen", "LABOR", "劳动合同（2026 年度）", "2026-02-01", "2027-01-31", false, true);
+        contract("crm-contract-4", "wu", "LABOR", "劳动合同（2025—2026）", "2025-12-01", "2026-12-31", false, true);
+        contract("crm-contract-5", "li", "LABOR", "劳动合同（2026—2027）", "2026-06-01", "2027-05-31", false, true);
+    }
+
+    /** 二期员工档案演示初始化：仅在 crm_staff 为空时写入 16 位预置成员的示例岗位、职责与入职日。 */
+    void seedCrmStaffProfiles() {
         if (tableCount("crm_staff") > 0) return;
-        jdbc.sql("INSERT IGNORE INTO crm_roles(user_id, role) VALUES(?,?)").params("lin", "OPERATIONS").update();
-        jdbc.sql("INSERT IGNORE INTO crm_roles(user_id, role) VALUES(?,?)").params("zhao", "OPERATIONS").update();
-        jdbc.sql("INSERT IGNORE INTO crm_roles(user_id, role) VALUES(?,?)").params("chen", "FINANCE").update();
-        jdbc.sql("INSERT IGNORE INTO crm_roles(user_id, role) VALUES(?,?)").params("wu", "HR").update();
-        staff("lin", "业务运营专员", "负责重点客户日常维护、企业参访与活动执行，定期更新客户档案与业务记录。");
-        staff("zhao", "客户成功主管", "负责会员权益服务、私宴与演出票务业务，统筹客户续约与满意度跟进。");
-        staff("chen", "商务结算专员", "负责营收台账核对、订单结算与退款跟踪，按月输出营收报表。");
-        staff("wu", "人力资源主管", "负责员工档案、劳动合同与到期提醒，组织招聘、培训与员工关系工作。");
-        staff("li", "技术负责人", "负责技术方案评审、系统交付与线上稳定性，参与企业参访的技术讲解。");
-        contract("crm-contract-1", "lin", "劳动合同（2026 年度）", "2026-01-01", "2026-12-15", true);
-        contract("crm-contract-2", "zhao", "劳动合同（2026—2027）", "2026-03-01", "2027-02-28", true);
-        contract("crm-contract-3", "chen", "劳动合同（2026 年度）", "2026-02-01", "2027-01-31", true);
-        contract("crm-contract-4", "wu", "劳动合同（2025—2026）", "2025-12-01", "2026-12-31", true);
-        contract("crm-contract-5", "li", "劳动合同（2026—2027）", "2026-06-01", "2027-05-31", true);
+        for (DemoStaffProfile profile : DEMO_STAFF_PROFILES) {
+            boolean matches = jdbc.sql("""
+                    SELECT COUNT(*) FROM users
+                    WHERE id = ? AND name = ? AND department = ? AND role = ?
+                    """)
+                    .params(profile.userId(), profile.expectedName(), profile.expectedDepartment(), profile.expectedRole().name())
+                    .query(Integer.class).single() > 0;
+            if (!matches) continue;
+            staff(profile);
+        }
+    }
+
+    private void grantPerm(String userId, String permission, String scope) {
+        jdbc.sql("""
+                INSERT INTO crm_permission_grants(user_id, permission, data_scope, granted_by, grant_source)
+                SELECT ?, ?, ?, 'seed', 'GLOBAL'
+                WHERE NOT EXISTS (SELECT 1 FROM crm_permission_grants WHERE user_id = ? AND permission = ?)
+                """).params(userId, permission, scope, userId, permission).update();
     }
 
     private int tableCount(String table) {
@@ -775,15 +857,20 @@ public class DataSeeder implements ApplicationRunner {
     private void customer(String id, String name, String type, String phone, String company, String notes, String ownerId) {
         String normPhone = phone == null ? null : phone.strip().replaceAll("[\\s\\-()]", "").replaceFirst("^\\+86", "");
         if (normPhone != null && normPhone.isEmpty()) normPhone = null;
-        jdbc.sql("INSERT INTO crm_customers(id,name,type,phone,phone_normalized,company,notes) VALUES(?,?,?,?,?,?,?)")
-                .params(id, name, type, phone, normPhone, company, notes).update();
+        String dept = "lin".equals(ownerId) ? "产品设计部" : "市场运营部";
+        jdbc.sql("INSERT INTO crm_customers(id,name,type,department,phone,phone_normalized,company,notes) VALUES(?,?,?,?,?,?,?,?)")
+                .params(id, name, type, dept, phone, normPhone, company, notes).update();
         jdbc.sql("INSERT INTO crm_customer_owners(customer_id,user_id) VALUES(?,?)")
+                .params(id, ownerId).update();
+        jdbc.sql("INSERT INTO crm_customer_grants(customer_id,user_id,granted_by,grant_source) VALUES(?,?,'seed','GLOBAL')")
                 .params(id, ownerId).update();
     }
 
-    private void membership(String id, String customerId, String kind, String tier, String startsOn, String endsOn, boolean active) {
-        jdbc.sql("INSERT INTO crm_memberships(id,customer_id,kind,tier,starts_on,ends_on,active) VALUES(?,?,?,?,?,?,?)")
-                .params(id, customerId, kind, tier, startsOn, endsOn, active).update();
+    private void membership(String id, String customerId, String kind, String tier, String startsOn, String endsOn, boolean active,
+                            String savedAmount, int activityCount, int missedPrizeCount) {
+        jdbc.sql("INSERT INTO crm_memberships(id,customer_id,kind,tier,starts_on,ends_on,active,saved_amount,activity_count,missed_prize_count) VALUES(?,?,?,?,?,?,?,?,?,?)")
+                .params(id, customerId, kind, tier, startsOn, endsOn, active,
+                        new java.math.BigDecimal(savedAmount), activityCount, missedPrizeCount).update();
     }
 
     private void entitlement(String id, String membershipId, String name, int quantity) {
@@ -798,26 +885,42 @@ public class DataSeeder implements ApplicationRunner {
 
     private void business(String id, String customerId, String kind, String title, String businessDate,
                           String status, String ownerId, String notes, String[] participants) {
-        jdbc.sql("INSERT INTO crm_business(id,customer_id,kind,title,business_date,status,owner_id,notes) VALUES(?,?,?,?,?,?,?,?)")
-                .params(id, customerId, kind, title, businessDate, status, ownerId, notes).update();
+        String dept = "lin".equals(ownerId) ? "产品设计部" : "市场运营部";
+        jdbc.sql("INSERT INTO crm_business(id,customer_id,kind,title,business_date,status,owner_id,department,recorded_by,notes) VALUES(?,?,?,?,?,?,?,?,?,?)")
+                .params(id, customerId, kind, title, businessDate, status, ownerId, dept, ownerId, notes).update();
         for (String userId : participants) {
             jdbc.sql("INSERT INTO crm_participants(business_id,user_id) VALUES(?,?)")
                     .params(id, userId).update();
         }
     }
 
-    private void revenue(String id, String businessId, String entryDate, String amount, String status, String referenceNo) {
-        jdbc.sql("INSERT INTO crm_revenue(id,business_id,entry_date,amount,status,reference_no) VALUES(?,?,?,?,?,?)")
-                .params(id, businessId, entryDate, new java.math.BigDecimal(amount), status, referenceNo).update();
+    private void revenue(String id, String businessId, String sourceType, String entryDate, String amount, String status, String referenceNo) {
+        jdbc.sql("INSERT INTO crm_revenue(id,business_id,source_type,entry_date,amount,status,reference_no) VALUES(?,?,?,?,?,?,?)")
+                .params(id, businessId, sourceType, entryDate, new java.math.BigDecimal(amount), status, referenceNo).update();
     }
 
-    private void staff(String userId, String positionName, String duties) {
-        jdbc.sql("INSERT INTO crm_staff(user_id,position_name,duties) VALUES(?,?,?)")
-                .params(userId, positionName, duties).update();
+    private void seedDemoMallOrder(String source, String orderNo, String businessId, String revenueId,
+                                   String consignee, String phone, String address, String express, String tracking,
+                                   String productInfo, String orderAmount, String paidAmount,
+                                   String orderStatusRaw, String paymentStatusRaw, String orderedAt) {
+        jdbc.sql("""
+                INSERT INTO crm_store_order_details(business_id, order_no, trade_no, consignee, phone, shipping_address,
+                    express_company, tracking_no, product_info, order_amount, paid_amount, order_status_raw, payment_status_raw, ordered_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """).params(businessId, orderNo, orderNo, consignee, phone, address, express, tracking, productInfo,
+                new java.math.BigDecimal(orderAmount), new java.math.BigDecimal(paidAmount),
+                orderStatusRaw, paymentStatusRaw, orderedAt).update();
+        jdbc.sql("INSERT INTO crm_store_orders(source_name, external_id, business_id, revenue_id) VALUES (?,?,?,?)")
+                .params(source, orderNo, businessId, revenueId).update();
     }
 
-    private void contract(String id, String userId, String title, String startsOn, String endsOn, boolean active) {
-        jdbc.sql("INSERT INTO crm_contracts(id,user_id,title,starts_on,ends_on,active,file_name) VALUES(?,?,?,?,?,?,NULL)")
-                .params(id, userId, title, startsOn, endsOn, active).update();
+    private void staff(DemoStaffProfile profile) {
+        jdbc.sql("INSERT INTO crm_staff(user_id,position_name,duties,hired_on) VALUES(?,?,?,?)")
+                .params(profile.userId(), profile.positionName(), profile.duties(), profile.hiredOn()).update();
+    }
+
+    private void contract(String id, String userId, String contractType, String title, String startsOn, String endsOn, boolean indefinite, boolean active) {
+        jdbc.sql("INSERT INTO crm_contracts(id,user_id,contract_type,title,starts_on,ends_on,indefinite,active,file_name) VALUES(?,?,?,?,?,?,?,?,NULL)")
+                .params(id, userId, contractType, title, startsOn, endsOn, indefinite, active).update();
     }
 }

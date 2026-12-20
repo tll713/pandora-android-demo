@@ -71,9 +71,13 @@ try {
   assert.equal(await page.locator('#modal .todo-item').count(),12);
   await mkdir('output/playwright',{recursive:true});
   for(const width of [390,1280]) {
-    await page.setViewportSize({width,height:844});
+    const height = 844;
+    await page.setViewportSize({width,height});
     const box=await page.locator('#modal').boundingBox();
-    assert.ok(Math.abs(box.x+box.width/2-width/2)<1 && Math.abs(box.y+box.height/2-422)<1,'all items dialog stays centered in the viewport');
+    const topInset = width < 781 ? 36 : 0;
+    const bottomInset = width < 781 ? 20 : 0;
+    assert.ok(box.y >= topInset && box.y + box.height <= height - bottomInset);
+    assert.ok(Math.abs(box.x+box.width/2-width/2)<1 && Math.abs(box.y+box.height/2-(topInset+height-bottomInset)/2)<1,'all items dialog stays centered inside the available area');
     await page.screenshot({path:`output/playwright/todo-centered-${width}.png`});
   }
   await page.setViewportSize({width:390,height:844});

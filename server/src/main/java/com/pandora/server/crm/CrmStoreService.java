@@ -115,7 +115,7 @@ public class CrmStoreService {
      */
     @Transactional
     public ImportResult importFlatOrders(Actor actor, String source, List<FlatMallOrder> orders) {
-        actor.requireManagement();
+        actor.require(Permission.MALL_IMPORT);
         source = sourceName(source);
         if (orders == null || orders.isEmpty()) {
             throw invalid("订单表格至少填写一条有效数据");
@@ -262,16 +262,17 @@ public class CrmStoreService {
                 ps.setTimestamp(14, Timestamp.valueOf(o.orderedAt()));
             });
             jdbc.batchUpdate("""
-                    INSERT INTO crm_revenue (id, business_id, entry_date, amount, status, reference_no)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO crm_revenue (id, business_id, source_type, customer_id, entry_date, amount, status, reference_no)
+                    VALUES (?, ?, 'MALL_ORDER', ?, ?, ?, ?, ?)
                     """, toInsert, BATCH_CHUNK, (ps, item) -> {
                 FlatMallOrder o = item.order();
                 ps.setString(1, item.revenueId());
                 ps.setString(2, item.businessId());
-                ps.setDate(3, Date.valueOf(o.orderedAt().toLocalDate()));
-                ps.setBigDecimal(4, o.paidAmount());
-                ps.setString(5, o.paymentStatus().name());
-                ps.setString(6, revenueReferenceNo(o.tradeNo(), o.orderNo()));
+                ps.setString(3, item.customerId());
+                ps.setDate(4, Date.valueOf(o.orderedAt().toLocalDate()));
+                ps.setBigDecimal(5, o.paidAmount());
+                ps.setString(6, o.paymentStatus().name());
+                ps.setString(7, revenueReferenceNo(o.tradeNo(), o.orderNo()));
             });
             final String finalSource = source;
             jdbc.batchUpdate("""
@@ -293,14 +294,16 @@ public class CrmStoreService {
                         ps.setString(3, item.order().status().name());
                         ps.setString(4, item.existing().businessId());
                     });
-            jdbc.batchUpdate("UPDATE crm_revenue SET entry_date=?, amount=?, status=?, reference_no=? WHERE id=?",
+            jdbc.batchUpdate("UPDATE crm_revenue SET " + CrmFinanceService.RESET_REVIEW + "entry_date=?, amount=?, status=?, reference_no=? WHERE id=?",
                     toUpdate, BATCH_CHUNK, (ps, item) -> {
                         FlatMallOrder o = item.order();
-                        ps.setDate(1, Date.valueOf(o.orderedAt().toLocalDate()));
-                        ps.setBigDecimal(2, o.paidAmount());
-                        ps.setString(3, o.paymentStatus().name());
-                        ps.setString(4, revenueReferenceNo(o.tradeNo(), o.orderNo()));
-                        ps.setString(5, item.existing().revenueId());
+                        ps.setBigDecimal(1, o.paidAmount());
+                        ps.setString(2, o.paymentStatus().name());
+                        ps.setDate(3, Date.valueOf(o.orderedAt().toLocalDate()));
+                        ps.setBigDecimal(4, o.paidAmount());
+                        ps.setString(5, o.paymentStatus().name());
+                        ps.setString(6, revenueReferenceNo(o.tradeNo(), o.orderNo()));
+                        ps.setString(7, item.existing().revenueId());
                     });
             List<UpdateOrderWrite> detailUpdates = toUpdate.stream().filter(u -> u.existing().hasDetail()).toList();
             List<UpdateOrderWrite> detailInserts = toUpdate.stream().filter(u -> !u.existing().hasDetail()).toList();
@@ -505,7 +508,7 @@ public class CrmStoreService {
 
     @Transactional
     public ImportResult importBatch(Actor actor, StoreImport batch) {
-        actor.requireManagement();
+        actor.require(Permission.MALL_IMPORT);
         String source = sourceName(batch.source());
         Set<String> memberIds = new HashSet<>();
         Set<String> orderIds = new HashSet<>();
@@ -576,7 +579,10 @@ public class CrmStoreService {
         BigDecimal paidAmt = order.paidAmount() != null ? order.paidAmount() : order.amount();
         BigDecimal orderAmt = order.orderAmount() != null ? order.orderAmount() : order.amount();
         String refNo = revenueReferenceNo(order.tradeNo(), order.externalId().strip());
-        var payment = new RevenueInput(businessId, order.orderedOn(), paidAmt, order.paymentStatus(), refNo);
+        RevenueStatus paymentStatus = "部分退款".equals(text(order.paymentStatusRaw())) || order.paymentStatus() == RevenueStatus.PARTIAL
+                ? RevenueStatus.REVIEW : order.paymentStatus();
+        var payment = new RevenueInput(businessId, order.orderedOn(), paidAmt, paymentStatus, refNo,
+                RevenueSourceType.MALL_ORDER, member.customerId(), null);
         if (existing != null) {
             if (!existing.customerId().equals(member.customerId())) throw invalid("既有订单不能更换所属客户");
             db.sql("UPDATE crm_business SET title=?, business_date=?, status=? WHERE id=?")
@@ -628,7 +634,7 @@ public class CrmStoreService {
 
     @Transactional
     public SyncApplyResult applySynced(Actor actor, String batchId, String source, List<CrmStoreSyncClient.Item> items) {
-        actor.requireManagement();
+        actor.require(Permission.MALL_IMPORT);
         source = sourceName(source);
         int membersCreated = 0, membersUpdated = 0, ordersCreated = 0, ordersUpdated = 0, skipped = 0;
         for (CrmStoreSyncClient.Item item : items) {

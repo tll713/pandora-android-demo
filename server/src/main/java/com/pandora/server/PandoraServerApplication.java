@@ -1,5 +1,6 @@
 package com.pandora.server;
 
+import com.pandora.server.config.DemoStaffBackfillTool;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
@@ -15,6 +16,11 @@ public class PandoraServerApplication {
     }
 
     public static void main(String[] args) {
+        if (DemoStaffBackfillTool.isRequested(args)) {
+            int exitCode = DemoStaffBackfillTool.runCli(args);
+            if (exitCode != 0) System.exit(exitCode);
+            return;
+        }
         SpringApplication.run(PandoraServerApplication.class, args);
     }
 }

@@ -1,5 +1,13 @@
 package com.pandora.demo;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.webkit.JavascriptInterface;
@@ -131,6 +139,54 @@ public final class CrmDeviceBridge {
         } catch (IllegalArgumentException malformed) {
             activity.runOnUiThread(() -> android.widget.Toast.makeText(activity, "导出文件编码异常，请重试", android.widget.Toast.LENGTH_SHORT).show());
         }
+    }
+
+    @JavascriptInterface
+    public void showSystemNotification(String id, String title, String summary) {
+        if (id == null || id.trim().isEmpty()) return;
+        if (Build.VERSION.SDK_INT >= 33
+                && activity.checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        String safeTitle = sanitizeNotificationText(title, "潘多拉工作通知", 120);
+        String safeSummary = sanitizeNotificationText(summary, "收到一条新的工作消息", 160);
+        int noticeId = id.hashCode() & 0x7fffffff;
+        if (noticeId == 0) noticeId = 1;
+        final int finalNoticeId = noticeId;
+        activity.runOnUiThread(() -> {
+            try {
+                NotificationManager manager = (NotificationManager) activity.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (manager == null) return;
+                String channelId = "pandora_work_updates";
+                if (manager.getNotificationChannel(channelId) == null) {
+                    NotificationChannel channel = new NotificationChannel(
+                            channelId, "潘多拉工作通知", NotificationManager.IMPORTANCE_DEFAULT);
+                    channel.setDescription("任务派发、审核更新与合同/会员到期提醒");
+                    manager.createNotificationChannel(channel);
+                }
+                Intent intent = new Intent(activity, MainActivity.class);
+                intent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                PendingIntent pi = PendingIntent.getActivity(
+                        activity, finalNoticeId, intent,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                Notification notification = new Notification.Builder(activity, channelId)
+                        .setSmallIcon(android.R.drawable.ic_dialog_info)
+                        .setContentTitle(safeTitle)
+                        .setContentText(safeSummary)
+                        .setStyle(new Notification.BigTextStyle().bigText(safeSummary))
+                        .setContentIntent(pi)
+                        .setAutoCancel(true)
+                        .build();
+                manager.notify(finalNoticeId, notification);
+            } catch (Exception ignored) { }
+        });
+    }
+
+    private static String sanitizeNotificationText(String raw, String fallback, int maxLen) {
+        if (raw == null) return fallback;
+        String clean = raw.replaceAll("[\\p{Cntrl}&&[^\n\t]]", " ").trim();
+        if (clean.isEmpty()) return fallback;
+        return clean.length() > maxLen ? clean.substring(0, maxLen) : clean;
     }
 
     private static KeyStore keyStore() throws Exception {

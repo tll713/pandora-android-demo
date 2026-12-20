@@ -13,7 +13,8 @@ export async function serveAndroid(context, api, broken = false) {
   const files = source.match(/Set<String> FILES = new HashSet<>\(Arrays\.asList\(([^)]+)\)\);/s);
   assert.ok(files, 'Android asset allowlist must be read from MainActivity');
   const allowed = new Set(JSON.parse(`[${files[1]}]`));
-  // Only APK assets are intercepted. Every API request reaches the actual backend.
+  assert.ok(allowed.has('src/mobile.css'), 'The APK must serve the mobile dialog stylesheet');
+  // Serve bundled assets here. Callers can route API requests separately.
   await context.route('https://appassets.androidplatform.net/**', async route => {
     const file = new URL(route.request().url()).pathname.slice(1) || 'index.html';
     if (!allowed.has(file)) return route.fulfill({ status:404, body:'Not found' });

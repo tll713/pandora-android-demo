@@ -1,1158 +1,1727 @@
-const customerTypes = { PERSON:'个人', COMPANY:'企业' };
-const customerTiers = { NORMAL:'普通客户', VIP:'重要 VIP', CONFIDENTIAL:'机密核心' };
-const membershipKinds = { MALL:'商城会员', TICKET_ANNUAL:'票务年卡', SERVICE:'服务会员' };
-const businessKinds = { MALL_ORDER:'线上商城', TICKETING:'线下赛演票务', PRIVATE_BANQUET:'高端私宴',
-  BUSINESS_VISIT:'企业参访', SALON:'线下沙龙', MEMBER_SERVICE:'会员服务' };
-const businessStatuses = { PLANNED:'待开展', IN_PROGRESS:'进行中', COMPLETED:'已完成', CANCELLED:'已取消' };
-const usageStatuses = { SCHEDULED:'待交付', IN_PROGRESS:'服务中', COMPLETED:'已完成', CANCELLED:'已取消' };
-const paymentStatuses = { PENDING:'待收款', RECEIVED:'已收款', REFUNDED:'已退款' };
-const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-const CSV = 'text/csv';
-const MAX_IMPORT_BYTES = 20 * 1024 * 1024;
+/**
+ * 潘多拉 App 端「客户管理」模块：
+ * - 四大动态权限标签：客户档案、事项登记、商城订单（含 Excel/CSV 导入）、权限交接（A->B 与快捷调权）；
+ * - 去“业务”化：客户档案取消固定单一负责人、维护负责部门与动态授权人员；服务事项采用 SX- 编号与 6 类分类并允许不挂客户；
+ * - 严格按后端返回的可空字段裁剪敏感数据（抽奖次数与返还/订单金额为 null 时完全不渲染）；
+ * - 保持单页全屏交互、window.pandoraBack() 栈式返回、Write-Key 重试幂等及 APP_AUTH 就地重连。
+ */
+
+const CUSTOMER_TYPES = { PERSON: '个人', COMPANY: '企业' };
+const CUSTOMER_TIERS = { NORMAL: '普通客户', VIP: 'VIP', CONFIDENTIAL: '机密客户' };
+const KIND_LABELS = {
+  TICKETING: '票务',
+  PRIVATE_BANQUET: '私宴',
+  BUSINESS_VISIT: '公司参访',
+  SALON: '线下沙龙',
+  MEMBER_SERVICE: '会员服务',
+  OTHER: '其他',
+  MALL_ORDER: '线上商城'
+};
+const SERVICE_KIND_KEYS = ['TICKETING', 'PRIVATE_BANQUET', 'BUSINESS_VISIT', 'SALON', 'MEMBER_SERVICE', 'OTHER'];
+const STATUS_LABELS = {
+  PLANNED: '待开始',
+  IN_PROGRESS: '进行中',
+  COMPLETED: '已完成',
+  CANCELLED: '已取消'
+};
+const USAGE_SERVICE_STATUS = {
+  SCHEDULED: '待安排',
+  CANCELLED: '已取消',
+  IN_PROGRESS: '服务中',
+  COMPLETED: '已完成'
+};
+const MEMBERSHIP_KIND_LABELS = {
+  MALL: '商城会员',
+  TICKET_ANNUAL: '票务年卡',
+  SERVICE: '服务会员'
+};
+const REVENUE_STATUS_LABELS = {
+  RECEIVED: '已实收',
+  PENDING: '待结算',
+  REFUNDED: '已退款',
+  REVIEW: '实付金额（部分退款待核对）'
+};
+const PERMISSION_LABELS = {
+  CUSTOMER_MANAGE: '客户档案管理',
+  CONFIDENTIAL_CUSTOMER_VIEW: '机密客户查看',
+  SERVICE_ITEM_MANAGE: '服务事项登记',
+  MALL_ORDER_VIEW: '商城订单查看',
+  MALL_IMPORT: '商城导入/同步',
+  REBATE_AMOUNT_VIEW: '返还/金额查看',
+  FINANCE_VIEW: '营收台账查看',
+  FINANCE_MANAGE: '营收入账管理',
+  HR_ONBOARDING: '人事入职合同',
+  LOTTERY_METRICS_VIEW: '抽奖指标查看'
+};
+const SCOPE_LABELS = { ALL: '全公司', DEPARTMENT: '本部门', ASSIGNED: '指定授权' };
+
 const MAX_PARTICIPANTS = 100;
-const money = new Intl.NumberFormat('zh-CN',{style:'currency',currency:'CNY'});
+const EXPORT_CHUNK_BYTES = 24576; // 3 的倍数，分片 btoa 无填充边界误差
+
+const randomWriteKey = () => {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+};
+
+const fmtMoney = value => {
+  if (value === null || value === undefined || value === '') return '';
+  const num = Number(value);
+  return Number.isFinite(num) ? num.toFixed(2) : String(value);
+};
+
+const encodeBase64Chunks = bytes => {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += EXPORT_CHUNK_BYTES) {
+    const slice = bytes.subarray(i, Math.min(bytes.length, i + EXPORT_CHUNK_BYTES));
+    let bin = '';
+    for (let j = 0; j < slice.length; j += 1) {
+      bin += String.fromCharCode(slice[j]);
+    }
+    out += btoa(bin);
+  }
+  return out;
+};
+
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+}
 
 export function createMobileCrm({ api, apiBase, token, user, open, refresh, notify, button, esc, dateKey }) {
-  const device = window.PandoraCrmDevice;
-  const control = (text, action, id='', className='soft-button') => button(esc(text),'crm-'+action,id,className);
-  const value = v => esc(v ?? '');
-  const item = (id, label, note, action, badgeHtml='') => `<div class="crm-item">${control(label,action,id,'crm-item-button')}${badgeHtml}<p>${value(note)}</p></div>`;
-  const option = (id,label,current) => `<option value="${value(id)}" ${id===current?'selected':''}>${value(label)}</option>`;
-  const options = (list,current) => Object.entries(list).map(([id,label])=>option(id,label,current)).join('');
-  const peopleOptions = (people,current) => people.map(p=>option(p.id,p.name+' · '+(p.department || '未设置部门'),current)).join('');
-  const input = (name,label,v,attrs='') => `<label>${label}<input name="${name}" value="${value(v)}" ${attrs}></label>`;
-  const select = (name,label,items,attrs='') => `<label>${label}<select name="${name}" ${attrs}>${items}</select></label>`;
-  const notes = (label,v,max=1000) => `<label>${label}<textarea name="notes" rows="3" maxlength="${max}">${value(v)}</textarea></label>`;
-  const check = (name,label,checked) => `<label class="crm-check"><input type="checkbox" name="${name}" ${checked?'checked':''}>${label}</label>`;
-  const section = (title, body, actions='') => `<section class="crm-section"><header><h3>${title}</h3>${actions}</header>${body}</section>`;
-  const fields = rows => `<dl class="crm-facts">${rows.map(([key,v])=>`<div><dt>${key}</dt><dd>${value(v || '—')}</dd></div>`).join('')}</dl>`;
-  const none = message => `<p class="crm-empty">${message}</p>`;
-  const path = (collection,id) => `/${collection}/${encodeURIComponent(id)}`;
+  const value = (s = '') => esc(s);
+  const control = (label, actionName, id = '', cls = 'soft-button') => button(label, `crm-${actionName}`, id, cls);
 
-  const defaultFilters = () => ({
-    customerType: '', customerTier: '', expiringOnly: false,
-    businessKind: '', businessStatus: '', dateFrom: '', dateTo: ''
-  });
+  let rootEl = null;
+  let accessInfo = null;
+  let sessionId = '';
+  let enrolling = null;
+  let navStack = [];
+  let activeTab = '';
+  let lastFailedAction = null;
+  let activeWriteKeys = new Map();
+  let customerCache = [];
+  let employeeCache = [];
+  let ownerCache = [];
+  let permissionMeta = null;
 
-  let access = null, accessRequest, accessToken, authorized = false, authorization, expiry, view = 0, active = false;
-  let tab = 'customers', query = '', records = [], overview = [], filters = defaultFilters();
-  let pageNum = 1, pageSize = 50, totalCount = 0, totalPages = 1, serverPaged = false, searchTimer = null;
-  let screen = 'list', backTarget = null, lastRequest = null;
-  let participationRange = { from: '', to: '' };
-  let rendered = { heading: '客户与业务', body: '', bind: null };
-  const writeKeys = new WeakMap();
+  const defaultCustomerFilter = () => ({ page: 1, size: 50, keyword: '', customerType: '', customerTier: '', expiringOnly: false, department: '' });
+  let customerFilter = defaultCustomerFilter();
+  const defaultItemFilter = () => ({ page: 1, size: 50, keyword: '', businessKind: '', businessStatus: '', dateFrom: '', dateTo: '' });
+  let itemFilter = defaultItemFilter();
+  const defaultMallFilter = () => ({ page: 1, size: 50, keyword: '', orderStatus: '', paymentStatus: '', dateFrom: '', dateTo: '' });
+  let mallFilter = defaultMallFilter();
 
-  function writeKeyFor(formEl, endpoint, payload) {
-    const body = JSON.stringify(payload ?? {});
-    const cached = formEl ? writeKeys.get(formEl) : null;
-    if (cached && cached.endpoint === endpoint && cached.body === body) return cached.key;
-    const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
-    if (formEl) writeKeys.set(formEl, { endpoint, body, key });
-    return key;
-  }
+  let rendered = { heading: '客户管理', body: '', bind: null };
 
-  function clearWriteKey(formEl) {
-    if (formEl) writeKeys.delete(formEl);
-  }
+  const deviceBridge = () => typeof window !== 'undefined' ? window.PandoraCrmDevice : null;
 
-  const isRoleManager = () => ['ADMIN','FOUNDER','管理员','创始人','系统管理员'].includes(user()?.role);
-  const allowed = () => Boolean(device && (isRoleManager() || access?.management || access?.jobs?.includes('OPERATIONS')));
-  const management = () => access ? (access.managementWrite ?? access.management) === true : isRoleManager();
-
-  function container() {
-    return document.querySelector('#crm-root');
-  }
-
-  function topTabs() {
-    const activeTab = screen === 'import' || screen === 'import-result' ? 'import' : tab;
-    const tabs = [
-      ['customers', '客户档案', 'list', 'customers'],
-      ['business', '业务记录', 'list', 'business'],
-      ...(management() ? [['import', '导入 Excel', 'import', '']] : [])
-    ];
-    return `<div class="segmented crm-primary-tabs" role="tablist" aria-label="客户与业务模块">${tabs.map(([id, label, act, arg]) =>
-      `<button type="button" role="tab" aria-selected="${activeTab === id}" class="segment ${activeTab === id ? 'is-active' : ''}" data-action="crm-${act}" data-id="${esc(arg)}">${label}</button>`
-    ).join('')}</div>`;
-  }
-
-  function paint() {
-    const host = container();
-    if (!host) return;
-    host.innerHTML = markup();
-    rendered.bind?.(host);
-  }
-
-  function markup() {
-    return `${topTabs()}${rendered.body || '<p class="crm-empty" role="status">正在加载客户与业务…</p>'}`;
-  }
-
-  function mount(host) {
-    if (!host) return;
-    rendered.bind?.(host);
-  }
-
-  function showPage(heading, body, bind = null) {
-    active = true;
-    rendered = { heading, body, bind };
-    paint();
-  }
-
-  function showError(heading, error, retryName, retryId = '', extraBack = '') {
-    const authIssue = error?.code === 'APP_AUTH' || error?.status === 401;
-    const label = authIssue ? '重新授权并重试' : '重试';
-    showPage(heading, `<section class="crm-section crm-error-card" role="alert">
-      <h3>${authIssue ? '设备授权已失效' : '加载未完成'}</h3>
-      <p class="crm-error">${value(error?.message || '操作未完成，请重试')}</p>
-      <div class="crm-toolbar">${control(label, retryName, retryId, 'primary-button')}${extraBack}</div>
-    </section>`);
-  }
-
-  function clearDevice() {
-    clearTimeout(expiry);
-    authorization = null;
-    authorized = false;
-    device?.clear();
-  }
-
-  function dismiss() {
-    if (!active) return;
-    active = false;
-    ++view;
-    records = [];
-    overview = [];
-    tab = 'customers';
-    query = '';
-    filters = defaultFilters();
-    clearTimeout(searchTimer);
-    pageNum = 1; totalCount = 0; totalPages = 1; serverPaged = false;
-    screen = 'list';
-    backTarget = null;
-    lastRequest = null;
-    rendered = { heading: '客户与业务', body: '', bind: null };
-  }
-
-  async function revokeSession() {
-    const previousToken = token();
-    if (!device || !previousToken || !authorized) return;
-    clearDevice();
-    try {
-      await fetch(apiBase+'/app/crm/session/revoke',{
-        method:'POST',
-        headers:{Authorization:'Bearer '+previousToken},
-        keepalive:true,
-        signal:AbortSignal.timeout(1500)
-      });
-    } catch { /* Best-effort session cleanup on logout. */ }
-  }
-
-  function reset(alreadyRevoked = false) {
-    const previousToken = token();
-    if (!alreadyRevoked && device && previousToken && authorized) {
-      void fetch(apiBase+'/app/crm/session/revoke',{method:'POST',headers:{Authorization:'Bearer '+previousToken},keepalive:true})
-        .catch(()=>{});
+  function normalizeAccess(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const perms = new Set(Array.isArray(raw.permissions) ? raw.permissions : []);
+    if (perms.size === 0) {
+      if (raw.management || raw.managementWrite) {
+        ['CUSTOMER_MANAGE', 'CONFIDENTIAL_CUSTOMER_VIEW', 'SERVICE_ITEM_MANAGE', 'MALL_ORDER_VIEW', 'MALL_IMPORT', 'REBATE_AMOUNT_VIEW', 'FINANCE_VIEW', 'FINANCE_MANAGE', 'HR_ONBOARDING'].forEach(p => perms.add(p));
+      } else {
+        const jobs = Array.isArray(raw.jobs) ? raw.jobs : [];
+        if (jobs.includes('OPERATIONS')) {
+          ['CUSTOMER_MANAGE', 'SERVICE_ITEM_MANAGE', 'MALL_ORDER_VIEW'].forEach(p => perms.add(p));
+        }
+        if (jobs.includes('FINANCE')) {
+          ['FINANCE_VIEW', 'FINANCE_MANAGE', 'REBATE_AMOUNT_VIEW'].forEach(p => perms.add(p));
+        }
+        if (jobs.includes('HR')) perms.add('HR_ONBOARDING');
+      }
     }
-    clearDevice();
-    dismiss();
-    access = null;
-    accessToken = null;
-    accessRequest = null;
-    participationRange = { from: '', to: '' };
+    return {
+      ...raw,
+      permissionsSet: perms,
+      scopes: raw.scopes || {},
+      managementWrite: Boolean(raw.managementWrite ?? raw.management),
+      managementRead: Boolean(raw.managementRead ?? raw.managementWrite ?? raw.management),
+      canManagePermissions: Boolean(raw.canManagePermissions || raw.managementWrite || raw.management),
+      canDelegateDepartment: Boolean(raw.canDelegateDepartment),
+      canSeeLotteryMetrics: Boolean(raw.canSeeLotteryMetrics || perms.has('LOTTERY_METRICS_VIEW')),
+      canSeeRebateAmount: Boolean(raw.canSeeRebateAmount || raw.managementRead || raw.managementWrite || raw.management || perms.has('REBATE_AMOUNT_VIEW') || perms.has('FINANCE_VIEW') || perms.has('FINANCE_MANAGE'))
+    };
   }
 
-  function expire(silent = false) {
-    clearDevice();
-    if (active && !silent) {
-      notify('客户与业务设备授权已失效，点击重新授权即可继续', true);
-    }
+  const hasPerm = p => Boolean(accessInfo?.permissionsSet?.has(p));
+  const canCustomers = () => hasPerm('CUSTOMER_MANAGE');
+  const canServiceItems = () => hasPerm('SERVICE_ITEM_MANAGE');
+  const canMallOrders = () => hasPerm('MALL_ORDER_VIEW') || hasPerm('MALL_IMPORT');
+  const canMallImport = () => hasPerm('MALL_IMPORT');
+  const canHandover = () => Boolean(accessInfo && (accessInfo.canManagePermissions || accessInfo.canDelegateDepartment || accessInfo.canHandover || accessInfo.managementWrite));
+  const canConfidential = () => Boolean(accessInfo && (accessInfo.managementWrite || hasPerm('CONFIDENTIAL_CUSTOMER_VIEW')));
+
+  const availableTabs = () => {
+    const tabs = [];
+    if (canCustomers()) tabs.push(['customers', '客户档案', 'customers']);
+    if (canServiceItems()) tabs.push(['serviceItems', '事项登记', 'service-items']);
+    if (canMallOrders()) tabs.push(['mallOrders', '商城订单', 'mall-orders']);
+    if (canHandover()) tabs.push(['handover', '权限交接', 'handover']);
+    return tabs;
+  };
+
+  function allowed() {
+    return availableTabs().length > 0;
   }
 
   async function updateAccess() {
-    if (!device || !token() || accessRequest) return;
-    const current = token();
-    if (accessToken !== current) access = null;
-    const wasAllowed = allowed();
-    const wasManagement = management();
-    accessRequest = api('/crm/access');
-    const pending = accessRequest;
+    if (!token()) {
+      accessInfo = null;
+      return null;
+    }
     try {
-      const data = await pending;
-      if (current !== token() || accessRequest !== pending) return;
-      access = data;
-      accessToken = current;
-      if (authorized && !allowed() && active) expire(true);
-      if (allowed() !== wasAllowed) refresh();
-      else if (active && management() !== wasManagement) paint();
-    } catch { /* An older backend may not have CRM. The entry can show a connection error. */ }
-    finally { if (accessRequest === pending) accessRequest = null; }
+      const raw = await api('/crm/access');
+      accessInfo = normalizeAccess(raw);
+      return accessInfo;
+    } catch {
+      return accessInfo;
+    }
   }
 
-  async function authorize() {
-    if (authorized) return;
-    if (authorization) return authorization;
-    const current = token();
-    const attempt = (async () => {
-      const {challenge} = await api('/app/crm/session/challenge',{method:'POST'});
-      if (current !== token()) throw new Error('登录状态已变更');
-      const enrollment = device.attest(challenge);
-      if (!enrollment) throw Object.assign(new Error('此手机暂无法生成 Android 设备密钥，请重启 App 或联系管理员检查授权模式'), {code:'APP_AUTH'});
-      const {session} = await api('/app/crm/session/enroll',{method:'POST',body:enrollment});
-      if (current !== token() || !device.activate(session)) throw Object.assign(new Error('App 设备授权失败，请点击重新授权'), {code:'APP_AUTH'});
-      authorized = true;
-      expiry = setTimeout(() => expire(false), 30 * 60 * 1000);
+  async function revokeSession() {
+    if (!token() || !sessionId) return;
+    try {
+      await api('/app/crm/session/revoke', { method: 'POST' });
+    } catch { /* ignore cleanup error */ }
+  }
+
+  function reset(clearDevice = true) {
+    sessionId = '';
+    enrolling = null;
+    navStack = [];
+    activeTab = '';
+    lastFailedAction = null;
+    activeWriteKeys.clear();
+    customerFilter = defaultCustomerFilter();
+    itemFilter = defaultItemFilter();
+    mallFilter = defaultMallFilter();
+    customerCache = [];
+    employeeCache = [];
+    ownerCache = [];
+    permissionMeta = null;
+    if (clearDevice) {
+      accessInfo = null;
+      try { deviceBridge()?.clear?.(); } catch { /* ignore */ }
+    }
+  }
+
+  async function ensureSession() {
+    if (sessionId) return sessionId;
+    if (enrolling) return enrolling;
+    enrolling = (async () => {
+      const bridge = deviceBridge();
+      if (!bridge) throw new Error('当前环境缺少安全设备签名支持，请在受信任客户端或带签名桥接环境中使用');
+      const { challenge } = await api('/app/crm/session/challenge', { method: 'POST' });
+      const payload = bridge.attest(challenge);
+      const enrolled = await api('/app/crm/session/enroll', { method: 'POST', body: payload });
+      sessionId = enrolled.session || 'fixture';
+      bridge.activate?.(sessionId);
+      return sessionId;
     })();
-    authorization = attempt;
-    try { await attempt; } finally { if (authorization === attempt) authorization = null; }
-  }
-
-  async function request(endpoint, {method='GET', payload, raw=false, binary=false, key=''}={}) {
-    const current = token();
-    await authorize();
-    if (current !== token()) throw new Error('登录状态已变更');
-    const body = raw ? await payload.arrayBuffer() : payload === undefined ? undefined : JSON.stringify(payload);
-    const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body ?? new Uint8Array();
-    const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))]
-      .map(value=>value.toString(16).padStart(2,'0')).join('');
-    const url = new URL(apiBase+'/app/crm'+endpoint,location.href);
-    const proofText = device.proof(method,url.pathname,digest,key);
-    const proof = proofText ? JSON.parse(proofText) : null;
-    if (!proof || current !== token()) {
-      expire(true);
-      throw Object.assign(new Error('App 授权已失效，请重新授权后继续'), {code:'APP_AUTH', status:403});
-    }
-    const headers = {Authorization:'Bearer '+current,'X-Pandora-App-Session':proof.session,
-      'X-Pandora-App-Nonce':proof.nonce,'X-Pandora-App-Signature':proof.signature};
-    if (body !== undefined) {
-      const rawType = payload?.name?.toLowerCase().endsWith('.csv') ? CSV : XLSX;
-      headers['Content-Type'] = raw ? rawType : 'application/json';
-    }
-    if (key) headers['X-Pandora-Write-Key'] = key;
-    const controller = new AbortController();
-    const timer = setTimeout(()=>controller.abort(),raw || binary ? 120000 : 12000);
     try {
-      const response = await fetch(url,{method,headers,body,cache:'no-store',redirect:'error',signal:controller.signal});
-      if (current !== token()) throw new Error('登录状态已变更');
-      if (response.ok && binary) return response.arrayBuffer();
-      if (response.status === 204) return {};
-      const responseBody = await response.json().catch(()=>({}));
-      if (response.status === 401 || responseBody.code === 'APP_AUTH') {
-        expire(true);
-        throw Object.assign(new Error(responseBody.error || 'App 授权已失效，请重新授权'), {status:response.status, code:'APP_AUTH'});
-      }
-      if (!response.ok && response.status === 403 && responseBody.code !== 'APP_AUTH') {
-        await updateAccess();
-        if (!allowed()) expire(true);
-      }
-      if (!response.ok) throw Object.assign(new Error(responseBody.error || '操作未完成，请重试'),{status:response.status, code:responseBody.code});
-      return responseBody;
-    } catch (error) {
-      if (error.name === 'AbortError' || error instanceof TypeError) throw new Error('连接服务失败，请检查网络后重试');
-      throw error;
+      return await enrolling;
     } finally {
-      clearTimeout(timer);
+      enrolling = null;
     }
   }
 
-  function tierBadge(tier) {
-    if (tier === 'VIP') return '<span class="crm-badge crm-badge--vip">重要 VIP</span>';
-    if (tier === 'CONFIDENTIAL') return '<span class="crm-badge crm-badge--secret">机密核心</span>';
-    return '';
-  }
-
-  function hasActiveFilters() {
-    if (query.trim()) return true;
-    if (tab === 'customers') return Boolean(filters.customerType || filters.customerTier || filters.expiringOnly);
-    return Boolean(filters.businessKind || filters.businessStatus || filters.dateFrom || filters.dateTo);
-  }
-
-  function buildQueryPayload(page) {
-    if (tab === 'customers') {
-      return {
-        page, size: pageSize,
-        keyword: query.trim() || null,
-        customerType: filters.customerType || null,
-        customerTier: filters.customerTier || null,
-        expiringOnly: filters.expiringOnly || null
-      };
+  async function signedFetch(method, subPath, body = null, { contentType = 'application/json', writeKey = '', rawResponse = false } = {}) {
+    await ensureSession();
+    const bridge = deviceBridge();
+    const fullPath = `/api/app/crm${subPath}`;
+    let bytes;
+    if (body == null) {
+      bytes = new Uint8Array(0);
+    } else if (body instanceof Uint8Array) {
+      bytes = body;
+    } else if (body instanceof ArrayBuffer) {
+      bytes = new Uint8Array(body);
+    } else if (typeof body === 'string') {
+      bytes = new TextEncoder().encode(body);
+    } else {
+      bytes = new TextEncoder().encode(JSON.stringify(body));
     }
-    return {
-      page, size: pageSize,
-      keyword: query.trim() || null,
-      businessKind: filters.businessKind || null,
-      businessStatus: filters.businessStatus || null,
-      dateFrom: filters.dateFrom || null,
-      dateTo: filters.dateTo || null
+    const digest = await sha256Hex(bytes);
+    const proofRaw = bridge.proof(method, fullPath, digest, writeKey || '');
+    const proof = typeof proofRaw === 'string' ? JSON.parse(proofRaw) : proofRaw;
+    const headers = {
+      Authorization: `Bearer ${token()}`,
+      'X-Pandora-App-Session': proof.session || sessionId,
+      'X-Pandora-App-Nonce': proof.nonce,
+      'X-Pandora-App-Signature': proof.signature
     };
-  }
+    if (writeKey) headers['X-Pandora-Write-Key'] = writeKey;
+    if (body != null && contentType) headers['Content-Type'] = contentType;
 
-  async function fetchListPage(page) {
-    const endpoint = tab === 'business' ? '/business/query' : '/customers/query';
+    let res;
     try {
-      const res = await request(endpoint, { method: 'POST', payload: buildQueryPayload(page) });
-      if (res && Array.isArray(res.items)) {
-        serverPaged = true;
-        pageNum = res.page || page;
-        totalCount = res.total ?? res.items.length;
-        totalPages = res.totalPages || Math.max(1, Math.ceil(totalCount / pageSize));
-        return res.items;
-      }
-    } catch (err) {
-      if (err?.status !== 404) throw err;
+      res = await fetch(`${apiBase}/app/crm${subPath}`, {
+        method,
+        headers,
+        body: body == null ? undefined : bytes
+      });
+    } catch (netErr) {
+      throw Object.assign(new Error('连接服务失败，请检查网络后重试。'), { status: 0 });
     }
-    serverPaged = false;
-    const fallback = await request(tab === 'business' ? '/business' : '/customers');
-    const arr = Array.isArray(fallback) ? fallback : [];
-    pageNum = 1; totalCount = arr.length; totalPages = 1;
-    return arr;
+
+    if (rawResponse) {
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        let parsed = null;
+        try { parsed = JSON.parse(text); } catch { /* ignore */ }
+        const err = new Error(parsed?.error || `请求失败 (${res.status})`);
+        err.code = parsed?.code;
+        err.status = res.status;
+        throw err;
+      }
+      return res;
+    }
+
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { /* ignore */ }
+    if (!res.ok) {
+      const err = new Error(data?.error || `请求失败 (${res.status})`);
+      err.code = data?.code;
+      err.status = res.status;
+      throw err;
+    }
+    return data;
   }
 
-  function renderPager(host = container()) {
-    const pager = host?.querySelector('[data-crm-pager]');
-    if (!pager) return;
-    if (!serverPaged || totalPages <= 1) {
-      pager.innerHTML = serverPaged && totalCount > 0 ? `<span class="crm-pager-info">共 ${totalCount} 条</span>` : '';
+  function topTabs() {
+    const tabs = availableTabs();
+    if (!tabs.length) return '';
+    return `<div class="segmented crm-primary-tabs" role="tablist" aria-label="客户管理模块">${tabs.map(([id, label, act]) =>
+      `<button class="segment ${activeTab === id ? 'is-active' : ''}" role="tab" aria-selected="${activeTab === id}" data-action="crm-${act}" data-id="">${value(label)}</button>`
+    ).join('')}</div>`;
+  }
+
+  function markup() {
+    return `${topTabs()}${rendered.body || '<p class="crm-empty" role="status">正在加载客户管理…</p>'}`;
+  }
+
+  function mount(container) {
+    rootEl = container || document.getElementById('crm-root');
+    if (!rootEl) return;
+    const focusedQuery = document.activeElement?.matches?.('[data-crm-query]') ? document.activeElement : null;
+    const selStart = focusedQuery?.selectionStart ?? null;
+    const selEnd = focusedQuery?.selectionEnd ?? null;
+    rootEl.innerHTML = markup();
+    try {
+      rendered.bind?.(rootEl);
+    } catch { /* ignore bind error */ }
+    if (focusedQuery) {
+      const nextInput = rootEl.querySelector('[data-crm-query]');
+      if (nextInput) {
+        nextInput.focus({ preventScroll: true });
+        if (selStart !== null && nextInput.setSelectionRange) {
+          nextInput.setSelectionRange(selStart, selEnd);
+        }
+      }
+    }
+  }
+
+  function showPage(heading, body, bind = null) {
+    rendered = { heading, body, bind };
+    if (rootEl && document.body.contains(rootEl)) {
+      mount(rootEl);
+    } else {
+      refresh();
+    }
+  }
+
+  function pushNav(entry) {
+    const top = navStack.at(-1);
+    if (top && top.name === entry.name && (top.id || '') === (entry.id || '')) return;
+    if (['customers', 'service-items', 'mall-orders', 'handover'].includes(entry.name)) {
+      navStack = [entry];
+    } else {
+      navStack.push(entry);
+    }
+  }
+
+  function listErrorMessage(error) {
+    if (error?.code === 'INVALID_FILTER') return '筛选条件无效，请检查选项和日期范围或重置筛选。';
+    if (error?.status === 400) return '列表请求未通过校验（400），请重置筛选后重试。';
+    if (error?.status === 0) return '暂时无法连接服务，请检查网络后重试。';
+    if (error?.status === 403) return '当前账号没有访问这些数据的权限。';
+    if (error?.status) return '列表加载失败（' + error.status + '），请稍后重试。';
+    if (!deviceBridge()) return '请使用已授权的潘多拉安卓 App 访问客户管理。';
+    return '无法完成设备验证或加载列表，请重试。';
+  }
+
+  function showError(heading, error, retryName, retryId) {
+    if (error?.code === 'APP_AUTH') {
+      sessionId = '';
+      lastFailedAction = { name: retryName, id: retryId };
+      showPage(heading, `<div class="crm-section crm-error-card">
+        <p class="crm-error" role="alert">${value('App 授权已失效，请重新授权后重试。')}</p>
+        <div class="crm-toolbar">${control('重新授权并重试', 'reauth', '', 'primary-button')}</div>
+      </div>`);
       return;
     }
-    pager.innerHTML = `<div class="crm-pager-bar">
-      <span class="crm-pager-info">共 ${totalCount} 条 · 第 ${pageNum} / ${totalPages} 页</span>
-      <div class="crm-pager-btns">
-        <button type="button" class="soft-button" data-crm-page="${pageNum - 1}" ${pageNum <= 1 ? 'disabled' : ''}>上一页</button>
-        <button type="button" class="soft-button" data-crm-page="${pageNum + 1}" ${pageNum >= totalPages ? 'disabled' : ''}>下一页</button>
-      </div>
-    </div>`;
-  }
-
-  function updateList(host = container()) {
-    const result = host?.querySelector('[data-crm-list]');
-    if (!result) return;
-    const needle = query.trim().toLowerCase();
-    const hits = serverPaged ? records : records.filter(r => {
-      if (tab === 'customers') {
-        if (filters.customerType && r.type !== filters.customerType) return false;
-        if (filters.customerTier && (r.tier || 'NORMAL') !== filters.customerTier) return false;
-        if (filters.expiringOnly && !r.hasExpiringMembership) return false;
-        if (!needle) return true;
-        return [r.id, r.name, r.phone, r.company, r.ownerName, customerTiers[r.tier || 'NORMAL']]
-          .some(v => v?.toLowerCase().includes(needle));
-      }
-      if (filters.businessKind && r.kind !== filters.businessKind) return false;
-      if (filters.businessStatus && r.status !== filters.businessStatus) return false;
-      if (filters.dateFrom && r.businessDate < filters.dateFrom) return false;
-      if (filters.dateTo && r.businessDate > filters.dateTo) return false;
-      if (!needle) return true;
-      return [r.id, r.title, r.customerName, r.ownerName, businessKinds[r.kind], businessStatuses[r.status]]
-        .some(v => v?.toLowerCase().includes(needle));
-    });
-    const resetBtn = host?.querySelector('[data-crm-reset-filters]');
-    if (resetBtn) resetBtn.hidden = !hasActiveFilters();
-    result.innerHTML = hits.map(r => {
-      if (tab === 'customers') {
-        const badges = tierBadge(r.tier) + (r.hasExpiringMembership ? '<span class="crm-badge crm-badge--warn">30 天内到期</span>' : '');
-        return item(r.id, r.name, [customerTypes[r.type], r.company, r.phone, r.ownerName ? '归属 ' + r.ownerName : ''].filter(Boolean).join(' · '), 'customer', badges);
-      }
-      return item(r.id, r.title, [businessKinds[r.kind], r.businessDate, businessStatuses[r.status], r.ownerName].filter(Boolean).join(' · '), 'business');
-    }).join('') || none(hasActiveFilters() ? '没有符合条件的记录' : tab === 'customers' ? '暂无客户档案' : '暂无业务记录');
-    renderPager(host);
-  }
-
-  async function reloadListInPlace(host, page = 1) {
-    const call = ++view;
-    try {
-      const items = await fetchListPage(page);
-      if (call !== view || !active) return;
-      records = items;
-      updateList(host);
-    } catch (error) {
-      if (call === view && active) notify(error.message || '加载失败', true);
-    }
-  }
-
-  async function list(selected=tab, call=view) {
-    if (!allowed()) return;
-    if (selected !== tab) { query = ''; filters = defaultFilters(); pageNum = 1; }
-    clearTimeout(searchTimer);
-    tab = selected;
-    screen = 'list';
-    backTarget = null;
-    lastRequest = { name: 'list', id: tab };
-    showPage('客户与业务','<p class="crm-empty" role="status">正在加载…</p>');
-    const [data, overviewData] = tab === 'business'
-      ? await Promise.all([fetchListPage(pageNum), request('/overview/business').catch(()=>[])])
-      : [await fetchListPage(pageNum), []];
-    if (call !== view || !active) return;
-    records = Array.isArray(data) ? data : [];
-    overview = Array.isArray(overviewData) ? overviewData : [];
-    const overviewHtml = tab === 'business' && overview.length
-      ? `<section class="crm-overview-grid" aria-label="六大业务线开展概览">${overview.map(o =>
-          `<article class="crm-overview-card"><span>${value(businessKinds[o.kind] || o.kind)}</span><strong>${o.total}</strong><small>待开展 ${o.planned} · 进行中 ${o.inProgress} · 已完成 ${o.completed}</small></article>`
-        ).join('')}</section>` : '';
-    const filterBar = tab === 'customers'
-      ? `<div class="crm-filters" data-crm-filters>
-          ${select('customerType','客户类型',option('','全部类型',filters.customerType)+options(customerTypes,filters.customerType))}
-          ${select('customerTier','客户分级',option('','全部分级',filters.customerTier)+options(customerTiers,filters.customerTier))}
-          ${check('expiringOnly','仅看 30 天内到期会员',filters.expiringOnly)}
-          <div class="crm-filters-actions"><button type="button" class="text-button" data-crm-reset-filters ${hasActiveFilters()?'':'hidden'}>清除筛选</button></div>
-        </div>`
-      : `<div class="crm-filters" data-crm-filters>
-          ${select('businessKind','业务类型',option('','全部类型',filters.businessKind)+options(businessKinds,filters.businessKind))}
-          ${select('businessStatus','交付状态',option('','全部状态',filters.businessStatus)+options(businessStatuses,filters.businessStatus))}
-          ${input('dateFrom','开始日期',filters.dateFrom,'type="date"')}
-          ${input('dateTo','结束日期',filters.dateTo,'type="date"')}
-          <div class="crm-filters-actions"><button type="button" class="text-button" data-crm-reset-filters ${hasActiveFilters()?'':'hidden'}>清除筛选</button></div>
-        </div>`;
-    showPage('客户与业务',`${overviewHtml}<div class="crm-toolbar">
-      ${tab==='customers'?control('录入客户','new-customer','','primary-button'):control('登记业务','new-business','','primary-button')}
-      ${control('导出台账 Excel','export')}</div>
-      <label>${tab==='customers'?'搜索姓名、电话、公司或客户编号':'搜索标题、订单编号、交易单号或负责人'}
-        <input type="search" data-crm-query value="${value(query)}" placeholder="${tab==='customers'?'输入姓名、电话、公司或编号':'输入标题、订单号、业务类型或负责人'}"></label>
-      ${filterBar}
-      <div data-crm-list></div>
-      <div class="crm-pager" data-crm-pager></div>`, host => {
-      const triggerFilter = (immediate = false) => {
-        if (!serverPaged) return updateList(host);
-        clearTimeout(searchTimer);
-        if (immediate) void reloadListInPlace(host, 1);
-        else searchTimer = setTimeout(() => void reloadListInPlace(host, 1), 250);
-      };
-      const search = host.querySelector('[data-crm-query]');
-      if (search) {
-        search.addEventListener('input', event=>{
-          if (event.isComposing) return;
-          query = event.target.value;
-          triggerFilter(false);
-        });
-        search.addEventListener('compositionend',event=>{
-          query = event.target.value;
-          triggerFilter(false);
-        });
-      }
-      const filterEl = host.querySelector('[data-crm-filters]');
-      if (filterEl) {
-        filterEl.addEventListener('change', event => {
-          const el = event.target;
-          if (!el.name) return;
-          filters[el.name] = el.type === 'checkbox' ? el.checked : el.value;
-          triggerFilter(true);
-        });
-      }
-      const resetBtn = host.querySelector('[data-crm-reset-filters]');
-      if (resetBtn) {
-        resetBtn.addEventListener('click', () => {
-          query = '';
-          filters = defaultFilters();
-          if (search) search.value = '';
-          filterEl?.querySelectorAll('select,input').forEach(el => {
-            if (el.type === 'checkbox') el.checked = false;
-            else el.value = '';
-          });
-          triggerFilter(true);
-        });
-      }
-      const pagerEl = host.querySelector('[data-crm-pager]');
-      if (pagerEl) {
-        pagerEl.addEventListener('click', event => {
-          const btn = event.target.closest('[data-crm-page]');
-          if (!btn || btn.disabled) return;
-          const next = Number(btn.dataset.crmPage);
-          if (next >= 1 && next <= totalPages) void reloadListInPlace(host, next);
-        });
-      }
-      updateList(host);
-    });
-  }
-
-  async function customer(id,call=view) {
-    tab = 'customers';
-    screen = 'customer';
-    backTarget = { name: 'list', id: 'customers' };
-    lastRequest = { name: 'customer', id };
-    showPage('客户档案','<p class="crm-empty" role="status">正在加载客户档案…</p>');
-    const detail = await request(path('customers',id));
-    if (call !== view || !active) return;
-    const c = detail?.customer;
-    if (!c) throw new Error('客户档案数据异常，请稍后重试');
-    const memberships = detail.memberships || [];
-    const entitlements = detail.entitlements || [];
-    const usage = detail.usage || [];
-    const business = detail.business || [];
-    const stats = detail.stats;
-    const statsRows = stats ? [
-      ['累计业务场次', `${stats.businessCount} 场（已完成 ${stats.completedBusinessCount}）`],
-      ['权益核销进度', `${stats.usedEntitlements} / ${stats.totalEntitlements} 次`],
-      ...(stats.receivedTotal != null ? [['管理汇总已收款', money.format(stats.receivedTotal)]] : [])
-    ] : [];
-    const plans = memberships.map(plan=>{
-      const periodText = `${plan.startsOn ? value(plan.startsOn) : '未设起始日'} 至 ${plan.endsOn ? value(plan.endsOn) : '未设到期日'} · ${plan.active?'已启用':'已停用'}`;
-      const hasMallExtra = plan.kind === 'MALL' || plan.notes || Number(plan.savedAmount) > 0 || (plan.activityCount || 0) > 0 || (plan.missedPrizeCount || 0) > 0;
-      const mallExtra = hasMallExtra ? fields([
-        ...(plan.notes ? [['会员备注', plan.notes]] : []),
-        ['权益已省金额', money.format(Number(plan.savedAmount || 0))],
-        ['活动参与次数', `${plan.activityCount || 0} 次`],
-        ['未中奖次数', `${plan.missedPrizeCount || 0} 次`]
-      ]) : '';
-      return section(`${value(plan.tier)} · ${membershipKinds[plan.kind] || plan.kind}`,
-        `<p>${periodText}</p>${mallExtra}`+
-        entitlements.filter(e=>e.membershipId===plan.id).map(e=>`<div class="crm-entitlement">
-        <b>${value(e.name)}</b><span>剩余 ${e.quantity-e.used} / ${e.quantity}</span>
-        ${e.quantity>e.used?control('核销','usage',c.id+'/'+e.id):''}
-        ${usage.filter(u=>u.entitlementId===e.id).map(u=>{
-          const statusLabel = usageStatuses[u.serviceStatus] || '已完成';
-          const linkedBiz = u.businessTitle ? ` · 关联：${value(u.businessTitle)}` : '';
-          const actorText = u.actorName ? ` · 执行人：${value(u.actorName)}` : '';
-          const voidText = u.voided ? `（已撤销${u.voidReason ? '：' + value(u.voidReason) : ''}）` : '';
-          const nextStatus = u.serviceStatus === 'SCHEDULED' ? ['IN_PROGRESS','开始服务']
-            : u.serviceStatus === 'IN_PROGRESS' ? ['COMPLETED','标记完成'] : null;
-          return `<div class="crm-usage-row ${u.voided ? 'is-voided' : ''}">
-            <p>${value(u.usedOn)} · ${u.quantity} 次 · ${statusLabel}${linkedBiz}${actorText} ${value(u.notes)} ${voidText}</p>
-            ${!u.voided ? `<div class="crm-usage-actions">
-              ${nextStatus ? control(nextStatus[1],'usage-status',c.id+'/'+u.id+'/'+nextStatus[0],'text-button') : ''}
-              ${control('撤销核销','usage-void',c.id+'/'+u.id,'text-button')}
-            </div>` : ''}
-          </div>`;
-        }).join('')}
-        </div>`).join(''),
-      control('编辑','membership',c.id+'/'+plan.id)+control('添加权益','entitlement',c.id+'/'+plan.id));
-    }).join('');
-    showPage(c.name,`<div class="crm-detail-head"><div class="crm-toolbar">${control('‹ 返回客户档案','list','customers')}${control('编辑客户','edit-customer',id)}${management()?control('合并重复客户','merge-customer',id):''}</div><h2>${value(c.name)}${tierBadge(c.tier)}</h2></div>`+
-      fields([['客户编号',c.id],['客户类型',customerTypes[c.type] || c.type],['客户分级',customerTiers[c.tier || 'NORMAL'] || '普通客户'],['联系电话',c.phone],['公司名称',c.company],
-        ['业务运营负责人',c.ownerName || '未分配'],['备注',c.notes]])+
-      (statsRows.length ? section('客户业务与核销统计', fields(statsRows)) : '')+
-      section('会员与权益',plans || none('暂无会员'),control('添加会员','membership',id))+
-      section('业务记录',business.map(b=>item(b.id,b.title,b.businessDate+' · '+(businessStatuses[b.status] || b.status),'business')).join('')
-        || none('暂无业务记录'),control('登记业务','new-business',id)));
-  }
-
-  async function business(id,call=view) {
-    tab = 'business';
-    screen = 'business';
-    backTarget = { name: 'list', id: 'business' };
-    lastRequest = { name: 'business', id };
-    showPage('业务记录','<p class="crm-empty" role="status">正在加载业务详情…</p>');
-    const detail = await request(path('business',id));
-    if (call !== view || !active) return;
-    const b = detail?.business;
-    if (!b) throw new Error('业务记录数据异常，请稍后重试');
-    const participants = detail.participants || [];
-    const payments = detail.payments || [];
-    const storeOrder = detail.storeOrder;
-    const {canEdit, canViewCustomer} = detail;
-    const storeOrderSection = storeOrder ? section('线上商城订单明细', fields([
-      ['订单编号', storeOrder.orderNo],
-      ['交易单号', storeOrder.tradeNo],
-      ['收货人', canViewCustomer ? storeOrder.consignee : '受保护（无客户档案权限）'],
-      ['手机号', canViewCustomer ? storeOrder.phone : '受保护（无客户档案权限）'],
-      ['收货地址', canViewCustomer ? storeOrder.shippingAddress : '受保护（无客户档案权限）'],
-      ['快递公司', storeOrder.expressCompany],
-      ['快递单号', storeOrder.trackingNo],
-      ['商品信息', storeOrder.productInfo],
-      ['订单金额', storeOrder.orderAmount != null ? money.format(storeOrder.orderAmount) : '—'],
-      ['实付金额', storeOrder.paidAmount != null ? money.format(storeOrder.paidAmount) : '—'],
-      ['下单时间', storeOrder.orderedAt ? String(storeOrder.orderedAt).replace('T', ' ').slice(0, 19) : '—'],
-      ['商城订单状态', storeOrder.orderStatusRaw],
-      ['商城支付状态', storeOrder.paymentStatusRaw]
-    ])) : '';
-    showPage(b.title,`<div class="crm-detail-head"><div class="crm-toolbar">${control('‹ 返回业务记录','list','business')}
-      ${canViewCustomer?control('查看客户档案','customer',b.customerId):''}
-      ${canEdit?control(b.imported?'维护业务人员':'编辑业务','edit-business',id):''}
-      ${canEdit && !b.imported?control('删除业务','delete-business',id):''}</div><h2>${value(b.title)}</h2></div>`+
-      fields([['业务编号',b.id],['客户',b.customerName || (canViewCustomer ? b.customerId : '受保护客户（无客户档案权限）')],['类型',businessKinds[b.kind] || b.kind],['业务日期',b.businessDate],
-        ['状态',businessStatuses[b.status] || b.status],['负责人',b.ownerName],['参与员工',participants.map(p=>p.name).join('、')],['业务说明',b.notes]])+
-      storeOrderSection+
-      (payments.length ? section('收款汇总',fields(payments.map(p=>[paymentStatuses[p.status] || p.status,money.format(p.amount)]))) : ''));
-  }
-
-  function form(title, markupBody, onSubmit, backBtn, label='保存', onBind = null, screenName = 'form') {
-    screen = screenName;
-    showPage(title,`<div class="crm-detail-head"><h2>${value(title)}</h2></div><form class="crm-form" data-crm-form>${markupBody}
-      <p class="crm-error" role="alert" hidden></p>
-      <div class="crm-toolbar">${backBtn || control('返回','list',tab)}<button type="submit" class="primary-button">${label}</button></div></form>`, host => {
-      const formEl = host.querySelector('[data-crm-form]');
-      if (!formEl) return;
-      onBind?.(formEl);
-      formEl.addEventListener('submit',async event=>{
-        event.preventDefault();
-        const submit = formEl.querySelector('[type="submit"]');
-        if (submit.disabled) return;
-        const call = view;
-        const error = formEl.querySelector('.crm-error');
-        error.hidden = true;
-        submit.disabled = true;
-        try {
-          const result = await onSubmit(new FormData(formEl), formEl);
-          clearWriteKey(formEl);
-          if (call === view && active && result) await result();
-        } catch (failure) {
-          if (call === view && active && formEl.isConnected) {
-            error.textContent = failure.code === 'APP_AUTH'
-              ? `${failure.message}（表单草稿已保留，可直接再次点击「${label}」重新授权并提交）`
-              : failure.message;
-            error.hidden = false;
-          } else if (call === view && active) {
-            notify(failure.message,true);
-          }
-        } finally {
-          submit.disabled = false;
-        }
-      });
-    });
-  }
-
-  async function customerForm(id,call=view) {
-    backTarget = id ? { name: 'customer', id } : { name: 'list', id: 'customers' };
-    lastRequest = { name: id ? 'edit-customer' : 'new-customer', id };
-    showPage(id ? '编辑客户' : '录入客户', '<p class="crm-empty" role="status">正在加载表单…</p>');
-    const [detail, owners] = await Promise.all([id?request(path('customers',id)):null,
-      management()?request('/customer-owners'):[]]);
-    if (call !== view || !active) return;
-    const c = detail?.customer;
-    const ownerList = Array.isArray(owners) ? [...owners] : [];
-    if (c?.ownerId && !ownerList.some(o=>o.id===c.ownerId)) {
-      ownerList.push({id:c.ownerId,name:c.ownerName || '原负责人',department:'历史负责人'});
-    }
-    form(c?'编辑客户':'录入客户',
-      input('name','客户名称（必填）',c?.name,'required maxlength="100"')+
-      select('type','客户类型',options(customerTypes,c?.type))+
-      select('tier','客户重要分级',options(customerTiers,c?.tier || 'NORMAL'))+
-      input('phone','联系电话',c?.phone,'type="tel" maxlength="40"')+
-      input('company','公司名称',c?.company,'maxlength="150"')+
-      '<div class="crm-dup-banner" data-crm-dup role="status" hidden></div>'+
-      (management()?select('ownerId','业务运营负责人',option('','未分配',c?.ownerId || '')+peopleOptions(ownerList,c?.ownerId)):'')+
-      notes('备注',c?.notes),async (data, formEl)=>{
-        const payload = Object.fromEntries(data);
-        const endpoint = id?path('customers',id):'/customers';
-        const result = await request(endpoint,
-          {method:id?'PUT':'POST',payload,key:id?'':writeKeyFor(formEl, endpoint, payload)});
-        notify('客户档案已保存');
-        return ()=>customer(result.id);
-      },c?control('返回客户档案','customer',id):control('返回客户档案','list','customers'),'保存', formEl => {
-      const dupBox = formEl.querySelector('[data-crm-dup]');
-      const phoneInput = formEl.elements.phone;
-      const companyInput = formEl.elements.company;
-      let checkSeq = 0;
-      const runDupCheck = async () => {
-        const phone = phoneInput?.value.trim() || '';
-        const company = companyInput?.value.trim() || '';
-        if (!phone && !company) { if (dupBox) dupBox.hidden = true; return; }
-        const seq = ++checkSeq;
-        try {
-          const res = await request('/customers/check-duplicate', {
-            method: 'POST', payload: { phone, company, excludeId: id || null }
-          });
-          if (seq !== checkSeq || !dupBox?.isConnected) return;
-          if (!res?.hasDuplicate) { dupBox.hidden = true; dupBox.innerHTML = ''; return; }
-          const lines = [];
-          if (res.accessibleMatches?.length) {
-            lines.push('<b>检测到已有相似客户档案：</b>' + res.accessibleMatches.map(m =>
-              `<div>${value(m.name)}（${value([m.phone,m.company].filter(Boolean).join(' · '))}） ${control('查看原档','customer',m.id,'text-button')}</div>`
-            ).join(''));
-          }
-          if (res.hiddenCount > 0) {
-            lines.push(`<span>系统内另有 ${res.hiddenCount} 位其他运营名下匹配该手机号或公司名称的客户档案，请注意避免重复建档。</span>`);
-          }
-          dupBox.innerHTML = lines.join('');
-          dupBox.hidden = false;
-        } catch { /* Non-blocking duplicate hint. */ }
-      };
-      phoneInput?.addEventListener('blur', runDupCheck);
-      companyInput?.addEventListener('blur', runDupCheck);
-    });
-  }
-
-  async function searchCustomers(keyword = '', limit = 30) {
-    try {
-      const res = await request('/customers/query', {
-        method: 'POST',
-        payload: { page: 1, size: limit, keyword: keyword.trim() || null }
-      });
-      if (res && Array.isArray(res.items)) return { items: res.items, total: res.total ?? res.items.length };
-    } catch (err) {
-      if (err?.status !== 404) throw err;
-    }
-    const fallback = await request('/customers');
-    const arr = Array.isArray(fallback) ? fallback : [];
-    const kw = keyword.trim().toLowerCase();
-    const filtered = kw ? arr.filter(c => [c.id, c.name, c.phone, c.company].some(v => v?.toLowerCase().includes(kw))) : arr;
-    return { items: filtered.slice(0, limit), total: filtered.length };
-  }
-
-  function customerPickerHtml(fieldName, label, placeholder, items, selectedId, total) {
-    const hintText = total > items.length
-      ? `已显示前 ${items.length} / ${total} 位客户，输入姓名、手机号或公司可远程检索`
-      : `共 ${items.length} 位可选客户`;
-    return `<div class="crm-picker">
-      <label>检索${label}<input type="search" data-crm-picker-search="${value(fieldName)}" placeholder="输入姓名、手机号或公司名搜索"></label>
-      ${select(fieldName, label, option('', placeholder, selectedId || '') +
-        items.map(c => option(c.id, [c.name, c.phone, c.company].filter(Boolean).join(' · '), selectedId || '')).join(''), 'required')}
-      <p class="crm-picker-hint" data-crm-picker-hint="${value(fieldName)}" role="status">${value(hintText)}</p>
-    </div>`;
-  }
-
-  function bindCustomerPicker(formEl, { fieldName, placeholder, excludeId = '', initialSelected = null }) {
-    const searchEl = formEl.querySelector(`[data-crm-picker-search="${fieldName}"]`);
-    const selectEl = formEl.elements[fieldName];
-    const hintEl = formEl.querySelector(`[data-crm-picker-hint="${fieldName}"]`);
-    if (!searchEl || !selectEl) return;
-    let timer = null, seq = 0;
-    const renderOptions = (items, total) => {
-      const currentVal = selectEl.value;
-      const list = items.filter(c => c.id !== excludeId);
-      if (initialSelected && initialSelected.id && initialSelected.id !== excludeId
-          && !list.some(c => c.id === initialSelected.id)) {
-        list.unshift(initialSelected);
-      }
-      const kept = currentVal && !list.some(c => c.id === currentVal)
-        ? [...selectEl.options].find(o => o.value === currentVal) : null;
-      selectEl.innerHTML = option('', placeholder, currentVal)
-        + (kept ? option(kept.value, kept.textContent, currentVal) : '')
-        + list.map(c => option(c.id, [c.name, c.phone, c.company].filter(Boolean).join(' · '), currentVal)).join('');
-      if (hintEl) {
-        hintEl.textContent = total > list.length
-          ? `已显示前 ${list.length} / ${total} 位匹配客户，可输入关键词进一步缩小范围`
-          : list.length ? `共匹配 ${list.length} 位客户` : '未找到匹配客户，请更换关键词';
-      }
-    };
-    const runSearch = async () => {
-      const mySeq = ++seq;
-      try {
-        const res = await searchCustomers(searchEl.value, 30);
-        if (mySeq !== seq || !selectEl.isConnected) return;
-        renderOptions(res.items, res.total);
-      } catch { /* Non-blocking remote search error. */ }
-    };
-    searchEl.addEventListener('input', event => {
-      if (event.isComposing) return;
-      clearTimeout(timer);
-      timer = setTimeout(() => void runSearch(), 250);
-    });
-    searchEl.addEventListener('compositionend', () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => void runSearch(), 250);
-    });
-  }
-
-  async function mergeCustomerForm(targetId, call = view) {
-    if (!management()) return;
-    backTarget = { name: 'customer', id: targetId };
-    lastRequest = { name: 'merge-customer', id: targetId };
-    showPage('合并重复客户', '<p class="crm-empty" role="status">正在加载客户列表…</p>');
-    const res = await searchCustomers('', 30);
-    if (call !== view || !active) return;
-    const candidates = res.items.filter(c => c.id !== targetId);
-    if (!candidates.length && res.total <= 1) throw new Error('当前没有可合并的其他客户档案');
-    form('合并重复客户',
-      '<p>将选中的重复客户档案合并到当前客户名下：原客户的会员资格、权益与业务记录将完整迁移，合并后原重复档案将被移除。</p>' +
-      customerPickerHtml('sourceCustomerId', '要被合并的重复客户', '请选择重复客户', candidates, '', Math.max(0, res.total - 1)),
-      async data => {
-        const sourceCustomerId = data.get('sourceCustomerId');
-        await request(path('customers', targetId) + '/merge', { method: 'POST', payload: { sourceCustomerId } });
-        notify('重复客户已合并');
-        return () => customer(targetId);
-      }, control('返回客户档案', 'customer', targetId), '确认合并', formEl => {
-        bindCustomerPicker(formEl, { fieldName: 'sourceCustomerId', placeholder: '请选择重复客户', excludeId: targetId });
-      });
-  }
-
-  function addMonths(isoDate, months) {
-    const [y, m, d] = isoDate.split('-').map(Number);
-    const dt = new Date(y, m - 1 + months, d);
-    return `${dt.getFullYear()}-${String(dt.getMonth()+1).padStart(2,'0')}-${String(dt.getDate()).padStart(2,'0')}`;
-  }
-
-  async function membershipForm(key,call=view) {
-    const [id, planId] = key.split('/');
-    backTarget = { name: 'customer', id };
-    lastRequest = { name: 'membership', id: key };
-    const url = path('customers',id)+'/memberships';
-    showPage(planId ? '编辑会员' : '添加会员', '<p class="crm-empty" role="status">正在加载表单…</p>');
-    const [existing, templates] = await Promise.all([
-      planId ? request(path('customers',id)).then(d => (d.memberships || []).find(m=>m.id===planId)) : null,
-      planId ? [] : request('/membership-templates').catch(()=>[])
-    ]);
-    if (call !== view || !active) return;
-    let selectedTemplate = null;
-    const templateField = !existing && templates.length
-      ? select('templateCode','快速套用常用会员模板（可选）',
-          option('','自定义填写','') + templates.map(t => option(t.code, t.label, '')).join('')) +
-        '<p class="crm-empty" data-crm-tpl-note hidden></p>'
-      : '';
-    form(existing?'编辑会员':'添加会员',
-      templateField +
-      select('kind','会员类型',options(existing?{[existing.kind]:membershipKinds[existing.kind]}:membershipKinds,existing?.kind))+
-      input('tier','会员等级',existing?.tier,'required maxlength="100"')+
-      input('startsOn','开始日期',existing?.startsOn || dateKey(),'type="date" required')+
-      input('endsOn','到期日期',existing?.endsOn,'type="date" required')+
-      check('active','已启用',existing?.active ?? true),async (data, formEl)=>{
-        const raw = Object.fromEntries(data);
-        delete raw.templateCode;
-        const payload = {
-          ...raw,
-          active: data.has('active'),
-          ...(selectedTemplate?.defaultEntitlements ? { initialEntitlements: selectedTemplate.defaultEntitlements } : {})
-        };
-        const endpoint = planId?url+'/'+encodeURIComponent(planId):url;
-        await request(endpoint,{method:planId?'PUT':'POST',payload,key:planId?'':writeKeyFor(formEl, endpoint, payload)});
-        notify('会员信息已保存');
-        return ()=>customer(id);
-      },control('返回客户档案','customer',id), '保存', formEl => {
-      const tplSel = formEl.elements.templateCode;
-      const noteEl = formEl.querySelector('[data-crm-tpl-note]');
-      if (!tplSel) return;
-      tplSel.addEventListener('change', () => {
-        selectedTemplate = templates.find(t => t.code === tplSel.value) || null;
-        if (!selectedTemplate) {
-          if (noteEl) { noteEl.hidden = true; noteEl.textContent = ''; }
-          return;
-        }
-        formEl.elements.kind.value = selectedTemplate.kind;
-        formEl.elements.tier.value = selectedTemplate.tier;
-        const start = formEl.elements.startsOn.value || dateKey();
-        formEl.elements.startsOn.value = start;
-        formEl.elements.endsOn.value = addMonths(start, selectedTemplate.durationMonths || 12);
-        if (noteEl && selectedTemplate.defaultEntitlements?.length) {
-          noteEl.textContent = '保存时将自动创建初始权益：' + selectedTemplate.defaultEntitlements.map(e => `${e.name}×${e.quantity}`).join('、');
-          noteEl.hidden = false;
-        }
-      });
-    });
-  }
-
-  async function entitlementForm(key,usage,call=view) {
-    const [id, related] = key.split('/');
-    backTarget = { name: 'customer', id };
-    lastRequest = { name: usage ? 'usage' : 'entitlement', id: key };
-    const url = usage?path('customers',id)+'/entitlements/'+encodeURIComponent(related)+'/usage'
-      :path('customers',id)+'/memberships/'+encodeURIComponent(related)+'/entitlements';
-    let formFields = input('name','权益名称','','required maxlength="100"');
-    let limit = 100000;
-    if (usage) {
-      showPage('核销权益', '<p class="crm-empty" role="status">正在加载权益信息…</p>');
-      const detail = await request(path('customers',id));
-      if (call !== view || !active) return;
-      const entitlement = (detail.entitlements || []).find(item=>item.id===related);
-      const plan = (detail.memberships || []).find(item=>item.id===entitlement?.membershipId);
-      const lastDay = plan?.endsOn && plan.endsOn < dateKey() ? plan.endsOn : dateKey();
-      if (!plan?.active || (plan.startsOn && lastDay < plan.startsOn)) throw new Error('当前会员没有可核销的有效日期');
-      limit = entitlement.quantity - entitlement.used;
-      if (limit < 1) throw new Error('剩余权益次数不足');
-      const bizList = detail.business || [];
-      const minAttr = plan.startsOn ? ' min="'+value(plan.startsOn)+'"' : '';
-      formFields = input('usedOn','核销日期',lastDay,'type="date" required'+minAttr+' max="'+value(lastDay)+'"') +
-        select('businessId','关联业务活动（选填）',option('','不关联具体业务','') +
-          bizList.map(b => option(b.id, `${b.title} · ${b.businessDate}`, '')).join('')) +
-        select('serviceStatus','服务完成状态',options({COMPLETED:'已完成',IN_PROGRESS:'服务中',SCHEDULED:'待交付'},'COMPLETED'));
-    }
-    form(usage?'核销权益':'添加权益',formFields+
-      input('quantity',usage?'核销次数':'总次数',1,'type="number" min="1" required max="'+limit+'"')+
-      (usage?notes('核销说明','',500):''),async (data, formEl)=>{
-        const raw = Object.fromEntries(data);
-        if (usage && !raw.businessId) delete raw.businessId;
-        const payload = {...raw,quantity:Number(data.get('quantity'))};
-        await request(url,{method:'POST',payload,key:writeKeyFor(formEl, url, payload)});
-        notify(usage ? '权益核销已记录' : '会员权益已添加');
-        return ()=>customer(id);
-      },control('返回客户档案','customer',id));
-  }
-
-  async function updateUsageStatus(key) {
-    const [customerId, usageId, serviceStatus] = key.split('/');
-    await request(`${path('customers',customerId)}/usage/${encodeURIComponent(usageId)}`, {
-      method: 'PUT', payload: { serviceStatus, voided: false }
-    });
-    notify('服务状态已更新');
-    return customer(customerId);
-  }
-
-  function voidUsageForm(key) {
-    const [customerId, usageId] = key.split('/');
-    backTarget = { name: 'customer', id: customerId };
-    form('撤销权益核销',
-      '<p>撤销后该次核销消耗的额度将自动返还给客户对应权益，并记入系统审计日志。</p>' +
-      input('voidReason', '撤销原因', '', 'maxlength="200" placeholder="例如：活动取消或重复核销冲正"'),
-      async data => {
-        await request(`${path('customers',customerId)}/usage/${encodeURIComponent(usageId)}`, {
-          method: 'PUT', payload: { voided: true, voidReason: data.get('voidReason') || '冲正撤销' }
-        });
-        notify('已撤销核销并返还权益次数');
-        return () => customer(customerId);
-      }, control('返回客户档案', 'customer', customerId), '确认撤销');
-  }
-
-  function deleteBusinessForm(id) {
-    backTarget = { name: 'business', id };
-    form('删除业务记录',
-      '<p>仅允许删除未关联营收记录且未关联有效核销记录的手工业务。删除操作将记入审计日志且不可恢复。</p>',
-      async () => {
-        await request(path('business', id), { method: 'DELETE' });
-        notify('业务记录已删除');
-        return () => list('business');
-      }, control('返回业务详情', 'business', id), '确认删除');
-  }
-
-  async function businessForm(id,customerId='',call=view) {
-    backTarget = id ? { name: 'business', id } : customerId ? { name: 'customer', id: customerId } : { name: 'list', id: 'business' };
-    lastRequest = { name: id ? 'edit-business' : 'new-business', id: id || customerId };
-    showPage(id ? '编辑业务' : '登记业务', '<p class="crm-empty" role="status">正在加载表单…</p>');
-    const [detail, rawPeople, customerRes] = await Promise.all([
-      id ? request(path('business',id)) : null,
-      request('/employees'),
-      id ? null : searchCustomers('', 30)
-    ]);
-    if (call !== view || !active) return;
-    const people = Array.isArray(rawPeople) ? [...rawPeople] : [];
-    const customers = customerRes ? [...customerRes.items] : [];
-    let preselected = customerId ? customers.find(c => c.id === customerId) || null : null;
-    if (!id && customerId && !preselected) {
-      try {
-        const cd = await request(path('customers', customerId));
-        if (call !== view || !active) return;
-        if (cd?.customer) { preselected = cd.customer; customers.unshift(preselected); }
-      } catch { /* Proceed with queried options. */ }
-    }
-    if (!id && !customers.length) throw new Error('请先录入客户档案，或请管理员分配客户');
-    if (id && !detail?.canEdit) throw new Error('没有权限修改此业务');
-    const b = detail?.business;
-    const previouslySelected = new Set((detail?.participants || []).map(p=>p.id));
-    const eligibleCount = people.length;
-    const eligible = new Set(people.map(p=>p.id));
-    (detail?.participants || []).forEach(p=>{ if (!people.some(v=>v.id===p.id)) people.push(p); });
-    const owners = people.filter(p=>eligible.has(p.id) || p.id===b?.ownerId);
-    if (detail?.responsible && !owners.some(p=>p.id===detail.responsible.id)) owners.push(detail.responsible);
-    const peopleFields = select('ownerId','业务负责人',option('','请选择负责人',b?.ownerId || '')+peopleOptions(owners,b?.ownerId),'required')+
-      `<fieldset class="crm-people"><legend>参与员工</legend><p data-crm-count role="status"></p>${people.map(p=>
-        `<label class="crm-check"><input type="checkbox" name="participants" value="${value(p.id)}"
-          ${previouslySelected.has(p.id)?'checked':''}>${value(p.name)} · ${value(p.department)}
-          ${eligible.has(p.id)?'':'（历史成员）'}</label>`).join('')}</fieldset>`;
-    const businessFields = (id ? '' : customerPickerHtml('customerId', '客户', '请选择客户', customers, customerId, customerRes?.total ?? customers.length))+
-      select('kind','业务类型',options(businessKinds,b?.kind))+
-      input('title','业务标题',b?.title,'required maxlength="150"')+
-      input('businessDate','业务日期',b?.businessDate || dateKey(),'type="date" required')+
-      select('status','交付状态',options(businessStatuses,b?.status))+notes('业务说明',b?.notes);
-    form(b?.imported?'维护业务人员':b?'编辑业务':'登记业务',
-      (b?.imported?'':businessFields)+peopleFields,async (data, formEl)=>{
-        const participants = data.getAll('participants');
-        if (participants.length > MAX_PARTICIPANTS) throw new Error('最多选择 100 位参与员工');
-        const values = Object.fromEntries(data);
-        const payload = b?.imported ? {ownerId:values.ownerId,participants}
-          : {...values,customerId:b?.customerId || values.customerId,participants};
-        const endpoint = id?path('business',id)+(b.imported?'/staff':''):'/business';
-        const result = await request(endpoint,
-          {method:id?'PUT':'POST',payload,key:id?'':writeKeyFor(formEl, endpoint, payload)});
-        notify('业务记录已保存');
-        return ()=>business(result.id);
-      },id?control('返回业务记录','business',id):customerId?control('返回客户档案','customer',customerId):control('返回业务记录','list','business'), '保存', formEl => {
-      if (!id) {
-        bindCustomerPicker(formEl, { fieldName: 'customerId', placeholder: '请选择客户', initialSelected: preselected });
-      }
-      const checklist = formEl.querySelector('.crm-people');
-      if (!checklist) return;
-      const boxes = [...checklist.querySelectorAll('input')];
-      const label = checklist.querySelector('[data-crm-count]');
-      const updateCount = () => {
-        const count = boxes.filter(box=>box.checked).length;
-        label.textContent = `已选 ${count} / ${people.length} 人${people.length>MAX_PARTICIPANTS?'（最多可选 100 人）':''}`;
-        if (people.length !== eligibleCount) label.textContent += '，含历史成员';
-        boxes.forEach(box=>box.disabled = !box.checked && count>=MAX_PARTICIPANTS);
-      };
-      checklist.addEventListener('change',updateCount);
-      updateCount();
-    });
-  }
-
-  function importForm() {
-    if (!management()) return;
-    screen = 'import';
-    backTarget = { name: 'list', id: 'customers' };
-    lastRequest = { name: 'import', id: '' };
-    form('导入 Excel',`<ol class="crm-steps">
-        <li><b>第一步：下载 20 列单表模板</b><p>下载最新 20 列单表「线上商城订单」标准 .xlsx 模板，直接匹配公司线上商城导出格式，单次最多支持 20,000 行。</p>
-          <div class="crm-toolbar">${control('下载 Excel 模板','template')}</div></li>
-        <li><b>第二步：选择商城导出的 .xlsx 或 .csv 文件</b><p>单文件不超过 20 MiB，支持 UTF-8 / GBK 编码 CSV 与标准 .xlsx，请勿在单元格内使用公式。</p>
-          <label>选择 .xlsx 或 .csv 文件<input name="file" type="file" accept=".xlsx,.csv,${CSV},${XLSX}" required></label></li>
-        <li><b>第三步：点击开始导入</b><p>系统将自动按手机号归并客户与会员并写入订单实付金额与物流明细；如有格式问题会标明行号与列名并整批回滚。</p></li>
-      </ol>`,async data=>{
-      const file = data.get('file');
-      const lower = (file?.name || '').toLowerCase();
-      if ((!lower.endsWith('.xlsx') && !lower.endsWith('.csv')) || file.size > MAX_IMPORT_BYTES || !file.size) {
-        throw new Error('请选择不超过 20 MiB 的 .xlsx 或 .csv 文件');
-      }
-      const result = await request('/store/import',{method:'POST',payload:file,raw:true});
-      return ()=>{
-        screen = 'import-result';
-        backTarget = { name: 'import', id: '' };
-        showPage('导入完成',`<section class="crm-section">
-          <h3>导入完成</h3>
-          <p role="status">新增会员 ${result.membersCreated} 条，更新 ${result.membersUpdated} 条。新增订单 ${result.ordersCreated} 条，更新 ${result.ordersUpdated} 条。</p>
-          <div class="crm-toolbar">${control('继续导入','import')}${control('查看业务记录','list','business','primary-button')}</div>
-        </section>`);
-      };
-    }, control('返回客户档案','list','customers'), '开始导入', null, 'import');
-  }
-
-  function bytesToBase64(bytes) {
-    const CHUNK = 0x8000;
-    const parts = [];
-    for (let i = 0; i < bytes.length; i += CHUNK) {
-      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK)));
-    }
-    return btoa(parts.join(''));
-  }
-
-  async function template() {
-    const bytes = new Uint8Array(await request('/store/template',{binary:true}));
-    device.saveTemplate(bytesToBase64(bytes));
-    notify('已获取 Excel 模板，请选择保存位置');
-  }
-
-  async function exportLedger() {
-    const bytes = new Uint8Array(await request('/export',{binary:true}));
-    const fileName = `潘多拉客户与业务台账-${dateKey()}.xlsx`;
-    if (typeof device?.saveExport === 'function') {
-      device.saveExport(bytesToBase64(bytes), fileName);
-      notify('已生成台账 Excel，请选择保存位置');
-    } else if (typeof device?.saveTemplate === 'function') {
-      device.saveTemplate(bytesToBase64(bytes));
-      notify('已生成台账 Excel，请选择保存位置');
-    } else {
-      const blob = new Blob([bytes], { type: XLSX });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url; a.download = fileName; a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      notify('已导出台账 Excel');
-    }
-  }
-
-  async function participation(call=view, range = participationRange) {
-    participationRange = { from: range?.from || '', to: range?.to || '' };
-    const yr = dateKey().slice(0,4);
-    open('我的业务参与','<div class="crm-mobile"><p role="status">正在加载…</p></div>');
-    let rows;
-    if (allowed()) {
-      try {
-        rows = await request('/participation/me', {
-          method: 'POST',
-          payload: { from: participationRange.from || null, to: participationRange.to || null }
-        });
-      } catch {
-        rows = null;
-      }
-    }
-    if (!rows) {
-      const params = new URLSearchParams();
-      if (participationRange.from) params.set('from', participationRange.from);
-      if (participationRange.to) params.set('to', participationRange.to);
-      const q = params.toString() ? '?' + params : '';
-      rows = await api('/crm/participation/me' + q);
-    }
-    if (call !== view) return;
-    const total = rows.length;
-    const responsibleCount = rows.filter(r => r.responsible).length;
-    const completedCount = rows.filter(r => r.status === 'COMPLETED').length;
-    const byKind = {};
-    for (const r of rows) byKind[r.kind] = (byKind[r.kind] || 0) + 1;
-    const byKindText = Object.entries(byKind).map(([k,v]) => `${businessKinds[k] || k} ${v}`).join(' · ') || '暂无分布';
-    const rangeHtml = `<form class="crm-part-range" data-crm-part-range>
-      ${input('from','开始日期',participationRange.from,'type="date"')}
-      ${input('to','结束日期',participationRange.to,'type="date"')}
+    const isList = ['customers', 'service-items', 'mall-orders'].includes(retryName);
+    const canReset = isList && error?.status === 400;
+    showPage(heading, `<div class="crm-section crm-error-card">
+      <p class="crm-error" role="alert">${value(isList ? listErrorMessage(error) : error?.message || '加载失败')}</p>
       <div class="crm-toolbar">
-        <button type="submit" class="primary-button">筛选时段</button>
-        ${control(`${yr} 全年`,'participation-year',yr)}
-        ${control('全部时段','participation-all','')}
+        ${canReset ? control('重置筛选', 'reset-list', retryName, 'primary-button') : control('重试', retryName, retryId || '', 'primary-button')}
+        ${navStack.length > 1 ? control('返回', 'back', '', 'soft-button') : ''}
       </div>
-    </form>`;
-    const summaryHtml = `<div class="crm-part-summary">
-      <div><span>参与总计</span><strong>${total} 场</strong><small>负责 ${responsibleCount} · 协办 ${total - responsibleCount}</small></div>
-      <div><span>已完成场次</span><strong>${completedCount} 场</strong><small>${value(byKindText)}</small></div>
-    </div>`;
-    const listHtml = rows.map(r => `<section class="crm-section">
-      ${r.title ? `<h3>${value(r.title)}</h3>` : ''}
-      ${fields([['业务编号',r.businessNumber || r.businessId],['业务类型',businessKinds[r.kind] || r.kind],
-        ['业务日期',r.businessDate],['状态',businessStatuses[r.status] || r.status],['参与方式',r.responsible?'负责人':'参与员工']])}
-      ${r.canOpenDetail ? `<div class="crm-toolbar">${button('查看业务详情','crm-open-business',r.businessId,'soft-button')}</div>` : ''}
-    </section>`).join('') || none('所选时段暂无参与记录');
-    open('我的业务参与',`<div class="crm-mobile">${rangeHtml}${summaryHtml}${listHtml}</div>`);
-    const formEl = document.querySelector('[data-crm-part-range]');
-    if (formEl) {
-      formEl.addEventListener('submit', event => {
-        event.preventDefault();
-        const fd = new FormData(formEl);
-        const from = fd.get('from') || '', to = fd.get('to') || '';
-        if (from && to && from > to) return notify('开始日期不能晚于结束日期', true);
-        void action('participation-range', `${from}|${to}`);
-      });
-    }
+    </div>`);
+  }
+
+  function dismiss() {
+    navStack = [];
+    activeWriteKeys.clear();
   }
 
   function back() {
-    if (!active) return false;
-    if (backTarget) {
-      const next = backTarget;
-      backTarget = null;
-      void action(next.name, next.id);
-      return true;
+    if (navStack.length <= 1) {
+      navStack = [];
+      return false;
     }
-    return false;
+    navStack.pop();
+    const prev = navStack.at(-1);
+    if (!prev) return false;
+    void runAction(prev.name, prev.id, true);
+    return true;
   }
 
   async function enter() {
-    return action('open', '');
+    if (!accessInfo) await updateAccess();
+    const tabs = availableTabs();
+    if (!tabs.length) {
+      rendered = { heading: '客户管理', body: '<p class="crm-empty">当前账号未分配客户管理或授权交接权限。</p>', bind: null };
+      mount();
+      return;
+    }
+    const targetAct = tabs[0][2];
+    const currentTop = navStack.at(-1);
+    if (currentTop) {
+      return runAction(currentTop.name, currentTop.id, true);
+    }
+    return action(targetAct, '');
   }
 
-  async function action(name,id) {
-    const changesView = !['template', 'export'].includes(name);
-    const call = changesView ? ++view : view;
+  async function ensureEmployees() {
     try {
-      if (name === 'participation') return await participation(call, participationRange);
-      if (name === 'participation-year') return await participation(call, { from: `${id}-01-01`, to: `${id}-12-31` });
-      if (name === 'participation-all') return await participation(call, { from: '', to: '' });
-      if (name === 'participation-range') {
-        const [from, to] = String(id || '').split('|');
-        return await participation(call, { from, to });
-      }
-      if (!allowed()) return;
-      if (!active) {
-        active = true;
-        showPage('客户与业务','<p class="crm-empty" role="status">正在验证 App 授权…</p>');
-        if (name === 'open') { await updateAccess(); if (accessRequest) await accessRequest; }
-      }
-      if (call !== view) return;
-      switch(name) {
-        case 'open': return await list('customers',call);
-        case 'list': return await list(id || 'customers',call);
-        case 'customer': return await customer(id,call);
-        case 'business': return await business(id,call);
-        case 'new-customer': return await customerForm('',call);
-        case 'edit-customer': return await customerForm(id,call);
-        case 'merge-customer': return await mergeCustomerForm(id,call);
-        case 'membership': return await membershipForm(id,call);
-        case 'entitlement': return await entitlementForm(id,false,call);
-        case 'usage': return await entitlementForm(id,true,call);
-        case 'usage-status': return await updateUsageStatus(id);
-        case 'usage-void': return voidUsageForm(id);
-        case 'new-business': return await businessForm('',id,call);
-        case 'edit-business': return await businessForm(id,'',call);
-        case 'delete-business': return deleteBusinessForm(id);
-        case 'import': return importForm();
-        case 'template': return await template();
-        case 'export': return await exportLedger();
-        case 'retry':
-          if (lastRequest) return await action(lastRequest.name, lastRequest.id);
-          return await list(tab, call);
-      }
+      employeeCache = await signedFetch('GET', '/employees');
+    } catch {
+      employeeCache = [];
+    }
+    return employeeCache;
+  }
+
+  async function ensureOwners() {
+    try {
+      ownerCache = await signedFetch('GET', '/customer-owners');
+    } catch {
+      ownerCache = [];
+    }
+    return ownerCache;
+  }
+
+  async function ensureCustomersForPicker() {
+    if (!canCustomers()) return [];
+    try {
+      const res = await signedFetch('POST', '/customers/query', { page: 1, size: 100 });
+      customerCache = Array.isArray(res?.items) ? res.items : (Array.isArray(res) ? res : []);
+    } catch {
+      customerCache = [];
+    }
+    return customerCache;
+  }
+
+  function writeKeyFor(keyName) {
+    if (!activeWriteKeys.has(keyName)) activeWriteKeys.set(keyName, randomWriteKey());
+    return activeWriteKeys.get(keyName);
+  }
+
+  function clearWriteKey(keyName) {
+    activeWriteKeys.delete(keyName);
+  }
+
+  function pagerHtml(result, pageActionPrefix) {
+    const page = result?.page || 1;
+    const totalPages = Math.max(1, result?.totalPages || 1);
+    const total = result?.total ?? (result?.items?.length || 0);
+    if (total <= 0) return '';
+    return `<div class="crm-pager"><div class="crm-pager-bar">
+      <span class="crm-pager-info">第 ${page} / ${totalPages} 页 · 共 ${total} 条</span>
+      <div class="crm-pager-btns">
+        <button class="soft-button" ${page <= 1 ? 'disabled' : ''} data-action="crm-${pageActionPrefix}-prev">上一页</button>
+        <button class="soft-button" ${page >= totalPages ? 'disabled' : ''} data-action="crm-${pageActionPrefix}-next">下一页</button>
+      </div>
+    </div></div>`;
+  }
+
+  // Only omit empty optional filters. The same bytes must be signed and sent.
+  function listQuery(filters) {
+    const body = { ...filters };
+    for (const key of ['customerType', 'customerTier', 'businessKind', 'businessStatus',
+      'orderStatus', 'paymentStatus', 'dateFrom', 'dateTo']) {
+      if (body[key] === '') delete body[key];
+    }
+    return body;
+  }
+
+  function hasActiveFilter(obj, defaults = {}) {
+    return Object.entries(obj).some(([k, v]) => !['page', 'size'].includes(k) && Boolean(v) && v !== defaults[k]);
+  }
+
+  // ======================== 1. 客户档案 ========================
+
+  async function loadCustomersList(skipPush = false) {
+    activeTab = 'customers';
+    if (!skipPush) {
+      pushNav({ name: 'customers', id: '' });
+      showPage('客户档案', '<p class="crm-empty" role="status">正在加载客户档案…</p>');
+    }
+    try {
+      const result = await signedFetch('POST', '/customers/query', listQuery(customerFilter));
+      const items = Array.isArray(result) ? result : (result?.items || []);
+      const total = Array.isArray(result) ? items.length : (result?.total ?? items.length);
+      const filtered = hasActiveFilter(customerFilter);
+      const countText = filtered ? `筛选结果 ${total} 条` : `共 ${total} 条`;
+
+      const toolbar = `<div class="crm-toolbar">
+        ${control('录入客户', 'new-customer', '', 'primary-button')}
+        ${control('导出台账 Excel', 'export-ledger', '', 'soft-button')}
+      </div>`;
+
+      const filters = `<form class="crm-filter-card" data-crm-customer-filter>
+        <label class="search-field">
+          <input type="search" name="keyword" data-crm-query value="${value(customerFilter.keyword)}" placeholder="搜索客户姓名、手机号、公司、部门或编号">
+        </label>
+        <div class="crm-filters">
+          <label>客户类型<select name="customerType">
+            <option value="">全部类型</option>
+            <option value="PERSON" ${customerFilter.customerType === 'PERSON' ? 'selected' : ''}>个人</option>
+            <option value="COMPANY" ${customerFilter.customerType === 'COMPANY' ? 'selected' : ''}>企业</option>
+          </select></label>
+          <label>客户分级<select name="customerTier">
+            <option value="">全部分级</option>
+            <option value="NORMAL" ${customerFilter.customerTier === 'NORMAL' ? 'selected' : ''}>普通客户</option>
+            <option value="VIP" ${customerFilter.customerTier === 'VIP' ? 'selected' : ''}>VIP</option>
+            ${canConfidential() ? `<option value="CONFIDENTIAL" ${customerFilter.customerTier === 'CONFIDENTIAL' ? 'selected' : ''}>机密客户</option>` : ''}
+          </select></label>
+          <label class="crm-check"><input type="checkbox" name="expiringOnly" ${customerFilter.expiringOnly ? 'checked' : ''}>仅看 30 天内到期会员</label>
+        </div>
+        <div class="crm-filter-summary">
+          <span data-crm-result-count>${countText}</span>
+          ${filtered ? '<button type="button" class="text-button" data-crm-reset-filters>重置筛选</button>' : ''}
+        </div>
+      </form>`;
+
+      const list = items.length ? `<div data-crm-list>${items.map(c => {
+        const tierCls = c.tier === 'CONFIDENTIAL' ? 'crm-badge--secret' : (c.tier === 'VIP' ? 'crm-badge--vip' : '');
+        const grantsText = (c.grantedUsers || []).map(g => g.name).join('、') || c.ownerName || '未单独授权';
+        return `<button type="button" class="crm-item-card" data-action="crm-customer" data-id="${value(c.id)}">
+          <div class="crm-item-head">
+            <b>${value(c.name)}</b>
+            <span class="crm-badge ${tierCls}">${CUSTOMER_TIERS[c.tier] || '普通客户'}</span>
+            <span class="crm-badge">${CUSTOMER_TYPES[c.type] || '个人'}</span>
+            ${c.hasExpiringMembership ? '<span class="crm-badge crm-badge--warn">即将到期</span>' : ''}
+          </div>
+          <p class="crm-item-note">负责部门：${value(c.department || '公共池')} · 授权跟进：${value(grantsText)}${c.phone ? ' · ' + value(c.phone) : ''}</p>
+        </button>`;
+      }).join('')}</div>` : '<p class="crm-empty">没有符合条件的记录</p>';
+
+      const pager = pagerHtml(result, 'cust-page');
+      showPage('客户档案', `${toolbar}${filters}${list}${pager}`, root => {
+        const form = root.querySelector('[data-crm-customer-filter]');
+        let timer = null;
+        const apply = () => {
+          customerFilter = {
+            ...customerFilter,
+            page: 1,
+            keyword: form.querySelector('[name=keyword]').value.trim(),
+            customerType: form.querySelector('[name=customerType]').value,
+            customerTier: form.querySelector('[name=customerTier]').value,
+            expiringOnly: form.querySelector('[name=expiringOnly]').checked
+          };
+          void loadCustomersList(true);
+        };
+        form.querySelector('[name=keyword]')?.addEventListener('input', () => {
+          clearTimeout(timer);
+          timer = setTimeout(apply, 220);
+        });
+        form.addEventListener('submit', e => { e.preventDefault(); apply(); });
+        form.querySelector('[name=customerType]')?.addEventListener('change', apply);
+        form.querySelector('[name=customerTier]')?.addEventListener('change', apply);
+        form.querySelector('[name=expiringOnly]')?.addEventListener('change', apply);
+        root.querySelector('[data-crm-reset-filters]')?.addEventListener('click', () => {
+          customerFilter = defaultCustomerFilter();
+          void loadCustomersList(true);
+        });
+      });
     } catch (error) {
-      if (call !== view) return;
-      if (name.startsWith('participation')) {
-        open('我的业务参与',`<div class="crm-mobile"><p class="crm-error" role="alert">${value(error.message)}</p>${control('重试','participation','')}</div>`);
-        return;
-      }
-      if (!active) return;
-      if (name === 'template' || name === 'export') {
-        notify(error.message, true);
-        return;
-      }
-      const extraBack = backTarget ? control('返回上级', backTarget.name, backTarget.id) : '';
-      showError('客户与业务', error, name, id, extraBack);
+      showError('客户档案', error, 'customers', '');
     }
   }
 
-  return {allowed, updateAccess, action, enter, back, markup, mount, dismiss, revokeSession, reset, device: Boolean(device)};
+  async function loadCustomerDetail(id, skipPush = false) {
+    activeTab = 'customers';
+    if (!skipPush) pushNav({ name: 'customer', id });
+    showPage('客户详情', '<p class="crm-empty" role="status">正在加载客户详情…</p>');
+    try {
+      const detail = await signedFetch('GET', `/customers/${encodeURIComponent(id)}`);
+      const c = detail.customer || {};
+      const stats = detail.stats || {};
+      const memberships = detail.memberships || [];
+      const entitlements = detail.entitlements || [];
+      const usage = detail.usage || [];
+      const serviceItems = detail.serviceItems || (detail.business || []).filter(b => b.kind !== 'MALL_ORDER');
+      const mallOrders = detail.mallOrders || (detail.business || []).filter(b => b.kind === 'MALL_ORDER');
+
+      const grantsNames = (c.grantedUsers && c.grantedUsers.length)
+        ? c.grantedUsers.map(u => u.name).join('、')
+        : (c.ownerName ? `${c.ownerName}` : '未单独授权');
+
+      const toolbar = `<div class="crm-toolbar">
+        ${control('‹ 返回列表', 'customers', '', 'soft-button')}
+        ${control('编辑资料', 'edit-customer', id, 'soft-button')}
+        ${control('新增会员', 'new-membership', id, 'soft-button')}
+        ${canServiceItems() ? control('登记事项', 'new-service-item', id, 'primary-button') : ''}
+      </div>`;
+
+      const facts = `<section class="crm-section">
+        <header><h3>${value(c.name)}</h3><span class="crm-badge">${CUSTOMER_TYPES[c.type] || c.type}</span><span class="crm-badge">${CUSTOMER_TIERS[c.tier] || '普通客户'}</span></header>
+        <dl class="crm-facts">
+          <div><dt>负责部门</dt><dd>${value(c.department || '公共池')}</dd></div>
+          <div><dt>授权跟进人</dt><dd>${value(grantsNames)}</dd></div>
+          <div><dt>联系电话</dt><dd>${value(c.phone || '未填写')}</dd></div>
+          <div><dt>公司/机构</dt><dd>${value(c.company || '未填写')}</dd></div>
+          ${c.ownerName ? `<div><dt>主要经办</dt><dd>${value(c.ownerName)}</dd></div>` : ''}
+          <div><dt>备注</dt><dd>${value(c.notes || '无')}</dd></div>
+        </dl>
+      </section>`;
+
+      const statsCards = `<div class="crm-overview-grid">
+        <div class="crm-overview-card"><span>服务事项</span><strong>${serviceItems.length}</strong><small>已完成 ${stats.completedBusinessCount ?? 0}</small></div>
+        <div class="crm-overview-card"><span>会员权益</span><strong>${stats.usedEntitlements ?? 0} / ${stats.totalEntitlements ?? 0}</strong><small>已核销 / 总额</small></div>
+        ${stats.receivedTotal != null ? `<div class="crm-overview-card"><span>累计实收</span><strong>¥${fmtMoney(stats.receivedTotal)}</strong><small>已确认收款，未扣退款</small></div>` : ''}
+      </div>`;
+
+      const memberSection = `<section class="crm-section">
+        <header><h3>会员资格 (${memberships.length})</h3></header>
+        ${memberships.length ? memberships.map(m => {
+          const mEnts = entitlements.filter(e => e.membershipId === m.id);
+          const showSaved = m.savedAmount !== null && m.savedAmount !== undefined;
+          const showLottery = m.activityCount != null || m.missedPrizeCount != null;
+          return `<div class="crm-entitlement">
+            <div class="crm-item-head">
+              <b>${value(m.tier)} · ${MEMBERSHIP_KIND_LABELS[m.kind] || m.kind}</b>
+              <span class="crm-badge ${m.active ? '' : 'crm-badge--warn'}">${m.active ? '生效中' : '已停用'}</span>
+              ${control('编辑', 'edit-membership', `${id}::${m.id}`, 'text-button')}
+              ${control('新增权益', 'new-entitlement', `${id}::${m.id}`, 'text-button')}
+            </div>
+            <p class="crm-item-note">有效期：${value(m.startsOn || '')} 至 ${value(m.endsOn || '')}${m.notes ? ' · ' + value(m.notes) : ''}</p>
+            <dl class="crm-facts">
+              ${showSaved ? `<div><dt>返还/已省金额</dt><dd>¥${fmtMoney(m.savedAmount)}</dd></div>` : ''}
+              ${showLottery ? `<div><dt>抽奖与活动次数</dt><dd>${m.activityCount ?? 0} 次</dd></div><div><dt>未中奖次数</dt><dd>${m.missedPrizeCount ?? 0} 次</dd></div>` : ''}
+            </dl>
+            ${mEnts.map(e => `<div class="crm-usage-row">
+              <div><b>${value(e.name)}</b> · 已用 ${e.used} / ${e.quantity}</div>
+              <div class="crm-usage-actions">${e.used < e.quantity ? control('核销', 'redeem', `${id}::${e.id}::${e.quantity - e.used}::${m.startsOn || ''}`, 'soft-button') : '<span class="crm-item-note">已核销完毕</span>'}</div>
+            </div>`).join('')}
+          </div>`;
+        }).join('') : '<p class="crm-empty">暂无会员资格</p>'}
+      </section>`;
+
+      const usageSection = `<section class="crm-section">
+        <header><h3>权益核销记录 (${usage.length})</h3></header>
+        ${usage.length ? usage.map(u => `<div class="crm-usage-row ${u.voided ? 'is-voided' : ''}">
+          <div><b>${value(u.usedOn)}</b> · ${u.quantity} 次 · ${USAGE_SERVICE_STATUS[u.serviceStatus] || u.serviceStatus || '已完成'}${u.notes ? ' · ' + value(u.notes) : ''}</div>
+          ${!u.voided ? `<div class="crm-usage-actions">
+            ${u.serviceStatus !== 'COMPLETED' ? control('标记完成', 'complete-usage', `${id}::${u.id}`, 'text-button') : ''}
+            ${control('撤销', 'void-usage', `${id}::${u.id}`, 'text-button')}
+          </div>` : `<small>已撤销：${value(u.voidReason || '')}</small>`}
+        </div>`).join('') : '<p class="crm-empty">暂无核销记录</p>'}
+      </section>`;
+
+      const bizSection = `<section class="crm-section">
+        <header><h3>关联服务事项 (${serviceItems.length})</h3></header>
+        ${serviceItems.length ? serviceItems.map(b => `<button type="button" class="crm-item-card" data-action="crm-service-item" data-id="${value(b.id)}">
+          <div class="crm-item-head"><b>${value(b.title)}</b><span class="crm-badge">${KIND_LABELS[b.kind] || b.kind}</span><span class="crm-badge">${STATUS_LABELS[b.status] || b.status}</span></div>
+          <p class="crm-item-note">${value(b.itemNumber || b.id)} · ${value(b.businessDate)}</p>
+        </button>`).join('') : '<p class="crm-empty">暂无关联服务事项</p>'}
+      </section>
+      <section class="crm-section">
+        <header><h3>关联商城订单 (${mallOrders.length})</h3></header>
+        ${mallOrders.length ? mallOrders.map(o => `<button type="button" class="crm-item-card" data-action="crm-mall-order" data-id="${value(o.id)}">
+          <div class="crm-item-head"><b>${value(o.title)}</b><span class="crm-badge">${STATUS_LABELS[o.status] || o.status}</span></div>
+          <p class="crm-item-note">${value(o.businessDate)} · 线上商城订单</p>
+        </button>`).join('') : '<p class="crm-empty">暂无商城订单</p>'}
+      </section>`;
+
+      showPage('客户详情', `${toolbar}${facts}${statsCards}${memberSection}${usageSection}${bizSection}`);
+    } catch (error) {
+      showError('客户详情', error, 'customer', id);
+    }
+  }
+
+  async function showCustomerForm(customerId = '') {
+    activeTab = 'customers';
+    pushNav({ name: customerId ? 'edit-customer' : 'new-customer', id: customerId });
+    showPage(customerId ? '编辑客户档案' : '录入客户档案', '<p class="crm-empty" role="status">正在准备表单…</p>');
+    try {
+      let existing = null;
+      if (customerId) {
+        const d = await signedFetch('GET', `/customers/${encodeURIComponent(customerId)}`);
+        existing = d.customer;
+      }
+      const assignees = canHandover() ? await ensureOwners() : [];
+      const currentGrantIds = new Set((existing?.grantedUsers || []).map(u => u.id));
+      const writeKey = writeKeyFor(`cust:${customerId || 'new'}`);
+
+      const html = `<div class="crm-toolbar">${control(customerId ? '返回客户详情' : '返回客户列表', customerId ? 'customer' : 'customers', customerId, 'soft-button')}</div>
+        <form class="crm-form crm-section" data-crm-customer-form>
+          <label>客户姓名 / 名称<input name="name" required maxlength="100" value="${value(existing?.name || '')}"></label>
+          <label>客户类型<select name="type">
+            <option value="PERSON" ${(existing?.type || 'PERSON') === 'PERSON' ? 'selected' : ''}>个人</option>
+            <option value="COMPANY" ${existing?.type === 'COMPANY' ? 'selected' : ''}>企业</option>
+          </select></label>
+          <label>客户分级<select name="tier">
+            <option value="NORMAL" ${(existing?.tier || 'NORMAL') === 'NORMAL' ? 'selected' : ''}>普通客户</option>
+            <option value="VIP" ${existing?.tier === 'VIP' ? 'selected' : ''}>VIP</option>
+            ${canConfidential() || existing?.tier === 'CONFIDENTIAL' ? `<option value="CONFIDENTIAL" ${existing?.tier === 'CONFIDENTIAL' ? 'selected' : ''}>机密客户</option>` : ''}
+          </select></label>
+          ${accessInfo?.managementWrite ? `<label>负责部门<input name="department" maxlength="60" value="${value(existing?.department || user()?.department || '')}" placeholder="留空表示公共池"></label>` : ''}
+          <label>联系电话<input name="phone" maxlength="40" value="${value(existing?.phone || '')}" placeholder="可选，用于防重复校验与商城匹配"></label>
+          <div data-crm-dup></div>
+          <label>公司/机构<input name="company" maxlength="150" value="${value(existing?.company || '')}"></label>
+          <label>备注<textarea name="notes" rows="3" maxlength="1000">${value(existing?.notes || '')}</textarea></label>
+          ${canHandover() && assignees.length ? `<fieldset><legend>授权跟进人（多选）</legend>
+            ${assignees.map(u => `<label class="crm-check"><input type="checkbox" name="grantedUserIds" value="${value(u.id)}" ${currentGrantIds.has(u.id) ? 'checked' : ''}>${value(u.name)}${u.department ? ` (${value(u.department)})` : ''}</label>`).join('')}
+          </fieldset>` : ''}
+          <p class="crm-error" role="alert" data-crm-form-error></p>
+          <div class="crm-toolbar"><button type="submit" class="primary-button">保存</button></div>
+        </form>`;
+
+      showPage(customerId ? '编辑客户档案' : '录入客户档案', html, root => {
+        const form = root.querySelector('[data-crm-customer-form]');
+        const dupBox = form.querySelector('[data-crm-dup]');
+        const errEl = form.querySelector('[data-crm-form-error]');
+        const checkDup = async () => {
+          const phone = form.querySelector('[name=phone]').value.trim();
+          const company = form.querySelector('[name=company]').value.trim();
+          if (!phone && !company) { dupBox.innerHTML = ''; return; }
+          try {
+            const res = await signedFetch('POST', '/customers/check-duplicate', { phone, company, excludeId: customerId || null });
+            if (res?.hasDuplicate) {
+              const names = (res.accessibleMatches || []).map(m => `${m.name} (${m.phone || m.company || ''})`).join('、');
+              dupBox.innerHTML = `<div class="crm-dup-banner">检测到已有相似客户档案：${value(names || `存在 ${res.hiddenCount || 1} 条受保护相似档案`)}</div>`;
+            } else {
+              dupBox.innerHTML = '';
+            }
+          } catch { dupBox.innerHTML = ''; }
+        };
+        form.querySelector('[name=phone]')?.addEventListener('blur', checkDup);
+        form.querySelector('[name=company]')?.addEventListener('blur', checkDup);
+        form.addEventListener('submit', async e => {
+          e.preventDefault();
+          errEl.textContent = '';
+          const payload = {
+            name: form.querySelector('[name=name]').value.trim(),
+            type: form.querySelector('[name=type]').value,
+            tier: form.querySelector('[name=tier]').value,
+            department: form.querySelector('[name=department]') ? form.querySelector('[name=department]').value.trim() : null,
+            phone: form.querySelector('[name=phone]').value.trim(),
+            company: form.querySelector('[name=company]').value.trim(),
+            notes: form.querySelector('[name=notes]').value.trim(),
+            grantedUserIds: form.querySelectorAll('[name=grantedUserIds]').length
+              ? Array.from(form.querySelectorAll('[name=grantedUserIds]:checked')).map(el => el.value)
+              : null
+          };
+          try {
+            if (customerId) {
+              await signedFetch('PUT', `/customers/${encodeURIComponent(customerId)}`, payload);
+              clearWriteKey(`cust:${customerId}`);
+              await loadCustomerDetail(customerId, true);
+            } else {
+              const res = await signedFetch('POST', '/customers', payload, { writeKey });
+              clearWriteKey('cust:new');
+              await loadCustomerDetail(res.id, false);
+            }
+          } catch (error) {
+            errEl.textContent = error.message || '保存失败';
+          }
+        });
+      });
+    } catch (error) {
+      showError('客户表单', error, customerId ? 'edit-customer' : 'new-customer', customerId);
+    }
+  }
+
+  async function showMembershipForm(arg) {
+    const [customerId, membershipId = ''] = String(arg).split('::');
+    activeTab = 'customers';
+    pushNav({ name: membershipId ? 'edit-membership' : 'new-membership', id: arg });
+    try {
+      let existing = null;
+      let templates = [];
+      if (membershipId) {
+        const d = await signedFetch('GET', `/customers/${encodeURIComponent(customerId)}`);
+        existing = (d.memberships || []).find(m => m.id === membershipId);
+      } else {
+        try { templates = await signedFetch('GET', '/membership-templates'); } catch { templates = []; }
+      }
+      const writeKey = writeKeyFor(`mem:${customerId}:${membershipId || 'new'}`);
+      const today = dateKey();
+      const html = `<div class="crm-toolbar">${control('返回客户详情', 'customer', customerId, 'soft-button')}</div>
+        <form class="crm-form crm-section" data-crm-membership-form>
+          ${templates.length ? `<label>快速套用模板<select name="template">
+            <option value="">自定义填写</option>
+            ${templates.map(t => `<option value="${value(t.code)}">${value(t.label)}</option>`).join('')}
+          </select></label>` : ''}
+          <label>会员类型<select name="kind" ${existing ? 'disabled' : ''}>
+            ${Object.entries(MEMBERSHIP_KIND_LABELS).map(([k, lbl]) => `<option value="${k}" ${existing?.kind === k ? 'selected' : ''}>${lbl}</option>`).join('')}
+          </select></label>
+          <label>会员等级 / 名称<input name="tier" required maxlength="60" value="${value(existing?.tier || '')}" placeholder="如 年度金卡 / 演出年卡"></label>
+          <label>生效日期<input type="date" name="startsOn" required value="${value(existing?.startsOn || today)}"></label>
+          <label>到期日期<input type="date" name="endsOn" required value="${value(existing?.endsOn || `${Number(today.slice(0, 4)) + 1}${today.slice(4)}`)}"></label>
+          <label class="crm-check"><input type="checkbox" name="active" ${existing ? (existing.active ? 'checked' : '') : 'checked'}>有效启用</label>
+          <label>备注<textarea name="notes" rows="2">${value(existing?.notes || '')}</textarea></label>
+          <p class="crm-error" role="alert" data-crm-form-error></p>
+          <div class="crm-toolbar"><button type="submit" class="primary-button">保存</button></div>
+        </form>`;
+
+      showPage(membershipId ? '编辑会员资格' : '新增会员资格', html, root => {
+        const form = root.querySelector('[data-crm-membership-form]');
+        const errEl = form.querySelector('[data-crm-form-error]');
+        let tplEnts = null;
+        form.querySelector('[name=template]')?.addEventListener('change', e => {
+          const t = templates.find(item => item.code === e.target.value);
+          if (!t) { tplEnts = null; return; }
+          form.querySelector('[name=kind]').value = t.kind;
+          form.querySelector('[name=tier]').value = t.tier;
+          tplEnts = t.defaultEntitlements || null;
+        });
+        form.addEventListener('submit', async e => {
+          e.preventDefault();
+          errEl.textContent = '';
+          const payload = {
+            kind: form.querySelector('[name=kind]').value,
+            tier: form.querySelector('[name=tier]').value.trim(),
+            startsOn: form.querySelector('[name=startsOn]').value,
+            endsOn: form.querySelector('[name=endsOn]').value,
+            active: form.querySelector('[name=active]').checked,
+            notes: form.querySelector('[name=notes]').value.trim(),
+            initialEntitlements: membershipId ? null : tplEnts
+          };
+          try {
+            if (membershipId) {
+              await signedFetch('PUT', `/customers/${encodeURIComponent(customerId)}/memberships/${encodeURIComponent(membershipId)}`, payload);
+            } else {
+              await signedFetch('POST', `/customers/${encodeURIComponent(customerId)}/memberships`, payload, { writeKey });
+            }
+            clearWriteKey(`mem:${customerId}:${membershipId || 'new'}`);
+            await loadCustomerDetail(customerId, true);
+          } catch (error) { errEl.textContent = error.message || '保存失败'; }
+        });
+      });
+    } catch (error) {
+      showError('会员表单', error, membershipId ? 'edit-membership' : 'new-membership', arg);
+    }
+  }
+
+  async function showEntitlementForm(arg) {
+    const [customerId, membershipId] = String(arg).split('::');
+    activeTab = 'customers';
+    pushNav({ name: 'new-entitlement', id: arg });
+    const writeKey = writeKeyFor(`ent:${arg}`);
+    showPage('新增会员权益', `<div class="crm-toolbar">${control('返回客户详情', 'customer', customerId, 'soft-button')}</div>
+      <form class="crm-form crm-section" data-crm-ent-form>
+        <label>权益名称<input name="name" required maxlength="80" placeholder="如 演出选座 / 专属参访"></label>
+        <label>可用次数<input type="number" name="quantity" required min="1" max="1000" value="1"></label>
+        <p class="crm-error" role="alert" data-crm-form-error></p>
+        <div class="crm-toolbar"><button type="submit" class="primary-button">保存</button></div>
+      </form>`, root => {
+      const form = root.querySelector('[data-crm-ent-form]');
+      form.addEventListener('submit', async e => {
+        e.preventDefault();
+        try {
+          await signedFetch('POST', `/customers/${encodeURIComponent(customerId)}/memberships/${encodeURIComponent(membershipId)}/entitlements`, {
+            name: form.querySelector('[name=name]').value.trim(),
+            quantity: Number(form.querySelector('[name=quantity]').value)
+          }, { writeKey });
+          clearWriteKey(`ent:${arg}`);
+          await loadCustomerDetail(customerId, true);
+        } catch (error) {
+          form.querySelector('[data-crm-form-error]').textContent = error.message || '保存失败';
+        }
+      });
+    });
+  }
+
+  async function showRedeemForm(arg) {
+    const [customerId, entId, remainStr, minDate = ''] = String(arg).split('::');
+    const remain = Math.max(1, Number(remainStr) || 1);
+    activeTab = 'customers';
+    pushNav({ name: 'redeem', id: arg });
+    const writeKey = writeKeyFor(`use:${customerId}:${entId}`);
+    showPage('核销会员权益', `<div class="crm-toolbar">${control('返回客户详情', 'customer', customerId, 'soft-button')}</div>
+      <form class="crm-form crm-section" data-crm-usage-form>
+        <label>使用日期<input type="date" name="usedOn" required ${minDate ? `min="${value(minDate)}"` : ''} value="${dateKey()}"></label>
+        <label>核销次数（剩余 ${remain} 次）<input type="number" name="quantity" required min="1" max="${remain}" value="1"></label>
+        <label>服务状态<select name="serviceStatus">
+          <option value="COMPLETED">已完成</option>
+          <option value="IN_PROGRESS">服务中</option>
+          <option value="SCHEDULED">待安排</option>
+        </select></label>
+        <label>核销备注<input name="notes" maxlength="200" placeholder="可选"></label>
+        <p class="crm-error" role="alert" data-crm-form-error></p>
+        <div class="crm-toolbar"><button type="submit" class="primary-button">确认核销</button></div>
+      </form>`, root => {
+      const form = root.querySelector('[data-crm-usage-form]');
+      form.addEventListener('submit', async e => {
+        e.preventDefault();
+        try {
+          await signedFetch('POST', `/customers/${encodeURIComponent(customerId)}/entitlements/${encodeURIComponent(entId)}/usage`, {
+            usedOn: form.querySelector('[name=usedOn]').value,
+            quantity: Number(form.querySelector('[name=quantity]').value),
+            serviceStatus: form.querySelector('[name=serviceStatus]').value,
+            notes: form.querySelector('[name=notes]').value.trim()
+          }, { writeKey });
+          clearWriteKey(`use:${customerId}:${entId}`);
+          await loadCustomerDetail(customerId, true);
+        } catch (error) {
+          form.querySelector('[data-crm-form-error]').textContent = error.message || '核销失败';
+        }
+      });
+    });
+  }
+
+  // ======================== 2. 事项登记 (Service Items SX-) ========================
+
+  async function loadServiceItemsList(skipPush = false) {
+    activeTab = 'serviceItems';
+    if (!skipPush) {
+      pushNav({ name: 'service-items', id: '' });
+      showPage('事项登记', '<p class="crm-empty" role="status">正在加载服务事项…</p>');
+    }
+    try {
+      const [overview, pageRes] = await Promise.all([
+        signedFetch('GET', '/overview/service-items').catch(() => []),
+        signedFetch('POST', '/service-items/query', listQuery(itemFilter))
+      ]);
+      const items = pageRes?.items || [];
+      const total = pageRes?.total ?? items.length;
+      const filtered = hasActiveFilter(itemFilter);
+      const countText = filtered ? `筛选结果 ${total} 条` : `共 ${total} 条`;
+
+      const cards = SERVICE_KIND_KEYS.map(kind => {
+        const row = (overview || []).find(o => o.kind === kind) || { total: 0, planned: 0, inProgress: 0, completed: 0 };
+        return `<div class="crm-overview-card"><span>${KIND_LABELS[kind]}</span><strong>${row.total ?? 0}</strong><small>进行中 ${row.inProgress ?? 0} · 完成 ${row.completed ?? 0}</small></div>`;
+      }).join('');
+
+      const toolbar = `<div class="crm-toolbar">
+        ${control('登记事项', 'new-service-item', '', 'primary-button')}
+      </div>`;
+
+      const filters = `<form class="crm-filter-card" data-crm-item-filter>
+        <label class="search-field">
+          <input type="search" name="keyword" data-crm-query value="${value(itemFilter.keyword)}" placeholder="搜索事项编号(SX-)、标题、部门或经办人">
+        </label>
+        <div class="crm-filters">
+          <label>事项分类<select name="businessKind">
+            <option value="">全部分类</option>
+            ${SERVICE_KIND_KEYS.map(k => `<option value="${k}" ${itemFilter.businessKind === k ? 'selected' : ''}>${KIND_LABELS[k]}</option>`).join('')}
+          </select></label>
+          <label>交付状态<select name="businessStatus">
+            <option value="">全部状态</option>
+            ${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}" ${itemFilter.businessStatus === k ? 'selected' : ''}>${v}</option>`).join('')}
+          </select></label>
+          <label>开始日期<input type="date" name="dateFrom" value="${value(itemFilter.dateFrom)}"></label>
+          <label>结束日期<input type="date" name="dateTo" value="${value(itemFilter.dateTo)}"></label>
+        </div>
+        <div class="crm-filter-summary">
+          <span data-crm-result-count>${countText}</span>
+          ${filtered ? '<button type="button" class="text-button" data-crm-reset-filters>重置筛选</button>' : ''}
+        </div>
+      </form>`;
+
+      const list = items.length ? `<div data-crm-list>${items.map(b => `<button type="button" class="crm-item-card" data-action="crm-service-item" data-id="${value(b.id)}">
+        <div class="crm-item-head">
+          <b>${value(b.title)}</b>
+          <span class="crm-badge">${KIND_LABELS[b.kind] || b.kind}</span>
+          <span class="crm-badge">${STATUS_LABELS[b.status] || b.status}</span>
+        </div>
+        <p class="crm-item-note">${value(b.itemNumber || b.id)} · ${value(b.businessDate)} · 经办：${value(b.recordedByName || b.ownerName || '未指定')} · 客户：${value(b.customerName || '公开/多客事项')}</p>
+      </button>`).join('')}</div>` : '<p class="crm-empty">没有符合条件的事项记录</p>';
+
+      const pager = pagerHtml(pageRes, 'item-page');
+      showPage('事项登记', `<div class="crm-overview-grid">${cards}</div>${toolbar}${filters}${list}${pager}`, root => {
+        const form = root.querySelector('[data-crm-item-filter]');
+        let timer = null;
+        const apply = () => {
+          itemFilter = {
+            ...itemFilter,
+            page: 1,
+            keyword: form.querySelector('[name=keyword]').value.trim(),
+            businessKind: form.querySelector('[name=businessKind]').value,
+            businessStatus: form.querySelector('[name=businessStatus]').value,
+            dateFrom: form.querySelector('[name=dateFrom]').value,
+            dateTo: form.querySelector('[name=dateTo]').value
+          };
+          void loadServiceItemsList(true);
+        };
+        form.querySelector('[name=keyword]')?.addEventListener('input', () => {
+          clearTimeout(timer);
+          timer = setTimeout(apply, 220);
+        });
+        form.addEventListener('submit', e => { e.preventDefault(); apply(); });
+        form.querySelectorAll('select, input[type=date]').forEach(el => el.addEventListener('change', apply));
+        root.querySelector('[data-crm-reset-filters]')?.addEventListener('click', () => {
+          itemFilter = defaultItemFilter();
+          void loadServiceItemsList(true);
+        });
+      });
+    } catch (error) {
+      showError('事项登记', error, 'service-items', '');
+    }
+  }
+
+  async function loadServiceItemDetail(id, skipPush = false) {
+    activeTab = 'serviceItems';
+    if (!skipPush) pushNav({ name: 'service-item', id });
+    showPage('服务事项详情', '<p class="crm-empty" role="status">正在加载详情…</p>');
+    try {
+      const detail = await signedFetch('GET', `/service-items/${encodeURIComponent(id)}`);
+      const b = detail.business || {};
+      const parts = detail.participants || [];
+      const payments = detail.payments || [];
+
+      const toolbar = `<div class="crm-toolbar">
+        ${control('‹ 返回列表', 'service-items', '', 'soft-button')}
+        ${detail.canEdit ? control('编辑事项', 'edit-service-item', id, 'primary-button') : ''}
+        ${detail.canEdit ? control('删除', 'delete-service-item', id, 'danger-button') : ''}
+        ${detail.canViewCustomer && b.customerId ? control('查看客户档案', 'customer', b.customerId, 'soft-button') : ''}
+      </div>`;
+
+      const facts = `<section class="crm-section">
+        <header><h3>${value(b.title)}</h3><span class="crm-badge">${KIND_LABELS[b.kind] || b.kind}</span><span class="crm-badge">${STATUS_LABELS[b.status] || b.status}</span></header>
+        <dl class="crm-facts">
+          <div><dt>事项编号</dt><dd>${value(b.itemNumber || b.id)}</dd></div>
+          <div><dt>日期</dt><dd>${value(b.businessDate)}</dd></div>
+          <div><dt>归属部门</dt><dd>${value(b.department || '公共/未分部门')}</dd></div>
+          <div><dt>经办人</dt><dd>${value(b.recordedByName || b.ownerName || '未指定')}</dd></div>
+          <div><dt>关联客户</dt><dd>${value(b.customerName || (b.customerId ? '受保护客户' : '公开/多客事项'))}</dd></div>
+          <div><dt>协同参与</dt><dd>${value(parts.map(p => p.name).join('、') || '无')}</dd></div>
+          <div><dt>说明</dt><dd>${value(b.notes || '无')}</dd></div>
+        </dl>
+      </section>`;
+
+      const paySection = payments.length ? `<section class="crm-section">
+        <header><h3>关联收款统计</h3></header>
+        <dl class="crm-facts">${payments.map(p => `<div><dt>${REVENUE_STATUS_LABELS[p.status] || p.status}</dt><dd>¥${fmtMoney(p.amount)}</dd></div>`).join('')}</dl>
+      </section>` : '';
+
+      showPage('服务事项详情', `${toolbar}${facts}${paySection}`);
+    } catch (error) {
+      showError('服务事项详情', error, 'service-item', id);
+    }
+  }
+
+  async function showServiceItemForm(arg = '') {
+    // arg starts with 'edit:' when editing existing item, otherwise preselected customerId (or empty)
+    const isEdit = String(arg).startsWith('edit:');
+    const targetId = isEdit ? String(arg).slice(5) : '';
+    const preCustomerId = isEdit ? '' : String(arg || '');
+    activeTab = 'serviceItems';
+    pushNav({ name: isEdit ? 'edit-service-item' : 'new-service-item', id: arg });
+    showPage(isEdit ? '编辑服务事项' : '登记服务事项', '<p class="crm-empty" role="status">正在准备表单…</p>');
+    try {
+      const [detail, customers, emps] = await Promise.all([
+        isEdit ? signedFetch('GET', `/service-items/${encodeURIComponent(targetId)}`) : Promise.resolve(null),
+        ensureCustomersForPicker(),
+        ensureEmployees()
+      ]);
+      const b = detail?.business || null;
+      const selectedCustId = isEdit ? (b?.customerId || '') : preCustomerId;
+      const selectedRecorder = b?.recordedBy || b?.ownerId || user()?.id || '';
+      const partIds = new Set((detail?.participants || []).map(p => p.id));
+      const writeKey = writeKeyFor(`item:${targetId || 'new'}`);
+
+      const custOptions = (list, selected) => `<option value="">不关联特定客户（公开/多客事项）</option>${list.map(c => `<option value="${value(c.id)}" ${c.id === selected ? 'selected' : ''}>${value(c.name)}${c.phone ? ` (${value(c.phone)})` : ''}</option>`).join('')}`;
+      const empCount = emps.length;
+      const limitNote = empCount > MAX_PARTICIPANTS ? `（最多可选 ${MAX_PARTICIPANTS} 人）` : '';
+
+      const html = `<div class="crm-toolbar">${control(isEdit ? '返回事项详情' : (preCustomerId ? '返回客户档案' : '返回事项列表'), isEdit ? 'service-item' : (preCustomerId ? 'customer' : 'service-items'), isEdit ? targetId : preCustomerId, 'soft-button')}</div>
+        <form class="crm-form crm-section" data-crm-item-form>
+          <label>事项分类<select name="kind" required>
+            ${SERVICE_KIND_KEYS.map(k => `<option value="${k}" ${(b?.kind || 'TICKETING') === k ? 'selected' : ''}>${KIND_LABELS[k]}</option>`).join('')}
+          </select></label>
+          <label>事项标题<input name="title" required maxlength="150" value="${value(b?.title || '')}" placeholder="如：VIP 线下沙龙接待"></label>
+          <label>事项日期<input type="date" name="businessDate" required value="${value(b?.businessDate || dateKey())}"></label>
+          <label>状态<select name="status">
+            ${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}" ${(b?.status || 'PLANNED') === k ? 'selected' : ''}>${v}</option>`).join('')}
+          </select></label>
+          <div class="crm-picker">
+            <label>关联客户（可选）<input type="search" data-crm-picker-search="customerId" placeholder="按客户姓名、手机号或公司过滤"></label>
+            <p class="crm-picker-hint" data-crm-picker-hint="customerId">共 ${customers.length} 位可选客户，留空即为公开/多客事项</p>
+            <select name="customerId">${custOptions(customers, selectedCustId)}</select>
+          </div>
+          ${accessInfo?.managementWrite ? `<label>归属部门<input name="department" maxlength="60" value="${value(b?.department || user()?.department || '')}"></label>` : ''}
+          <label>经办人<select name="recordedBy">
+            ${emps.map(e => `<option value="${value(e.id)}" ${e.id === selectedRecorder ? 'selected' : ''}>${value(e.name)}${e.department ? ` (${value(e.department)})` : ''}</option>`).join('')}
+            ${!emps.some(e => e.id === selectedRecorder) && selectedRecorder ? `<option value="${value(selectedRecorder)}" selected>${value(b?.recordedByName || selectedRecorder)}</option>` : ''}
+          </select></label>
+          <fieldset><legend>协同参与人 <span data-crm-part-count>已选 ${partIds.size} / ${empCount} 人${limitNote}</span></legend>
+            ${emps.map(e => `<label class="crm-check"><input type="checkbox" name="participants" value="${value(e.id)}" ${partIds.has(e.id) ? 'checked' : ''}>${value(e.name)}${e.department ? ` (${value(e.department)})` : ''}</label>`).join('')}
+          </fieldset>
+          <label>事项说明<textarea name="notes" rows="3" maxlength="1000">${value(b?.notes || '')}</textarea></label>
+          <p class="crm-error" role="alert" data-crm-form-error></p>
+          <div class="crm-toolbar"><button type="submit" class="primary-button">保存</button></div>
+        </form>`;
+
+      showPage(isEdit ? '编辑服务事项' : '登记服务事项', html, root => {
+        const form = root.querySelector('[data-crm-item-form]');
+        const pickerInput = form.querySelector('[data-crm-picker-search="customerId"]');
+        const pickerHint = form.querySelector('[data-crm-picker-hint="customerId"]');
+        const pickerSelect = form.querySelector('[name=customerId]');
+        const boxes = Array.from(form.querySelectorAll('[name=participants]'));
+        const countEl = form.querySelector('[data-crm-part-count]');
+
+        const syncParticipants = () => {
+          const checked = boxes.filter(bEl => bEl.checked).length;
+          if (countEl) countEl.textContent = `已选 ${checked} / ${empCount} 人${limitNote}`;
+          const lockMore = checked >= MAX_PARTICIPANTS;
+          boxes.forEach(bEl => { if (!bEl.checked) bEl.disabled = lockMore; });
+        };
+        boxes.forEach(bEl => bEl.addEventListener('change', syncParticipants));
+        syncParticipants();
+
+        pickerInput?.addEventListener('input', () => {
+          const q = pickerInput.value.trim().toLowerCase();
+          const matched = q ? customers.filter(c => [c.name, c.phone, c.company, c.department].some(v => v?.toLowerCase().includes(q))) : customers;
+          const prevVal = pickerSelect.value;
+          pickerSelect.innerHTML = custOptions(matched, matched.some(c => c.id === prevVal) ? prevVal : '');
+          if (pickerHint) pickerHint.textContent = q ? `共匹配 ${matched.length} 条记录` : `共 ${customers.length} 位可选客户，留空即为公开/多客事项`;
+        });
+
+        form.addEventListener('submit', async e => {
+          e.preventDefault();
+          const errEl = form.querySelector('[data-crm-form-error]');
+          errEl.textContent = '';
+          const recorder = form.querySelector('[name=recordedBy]')?.value || user()?.id || '';
+          const payload = {
+            customerId: pickerSelect.value || null,
+            kind: form.querySelector('[name=kind]').value,
+            title: form.querySelector('[name=title]').value.trim(),
+            businessDate: form.querySelector('[name=businessDate]').value,
+            status: form.querySelector('[name=status]').value,
+            ownerId: recorder,
+            recordedBy: recorder,
+            department: form.querySelector('[name=department]') ? form.querySelector('[name=department]').value.trim() : null,
+            participants: boxes.filter(bEl => bEl.checked).map(bEl => bEl.value),
+            notes: form.querySelector('[name=notes]').value.trim()
+          };
+          try {
+            if (isEdit) {
+              await signedFetch('PUT', `/service-items/${encodeURIComponent(targetId)}`, payload);
+              clearWriteKey(`item:${targetId}`);
+              await loadServiceItemDetail(targetId, true);
+            } else {
+              const res = await signedFetch('POST', '/service-items', payload, { writeKey });
+              clearWriteKey('item:new');
+              await loadServiceItemDetail(res.id, false);
+            }
+          } catch (error) { errEl.textContent = error.message || '保存失败'; }
+        });
+      });
+    } catch (error) {
+      showError('事项表单', error, isEdit ? 'edit-service-item' : 'new-service-item', arg);
+    }
+  }
+
+  // ======================== 3. 商城订单与导入 (Mall Orders) ========================
+
+  async function loadMallOrdersList(skipPush = false) {
+    activeTab = 'mallOrders';
+    if (!skipPush) {
+      pushNav({ name: 'mall-orders', id: '' });
+      showPage('商城订单', '<p class="crm-empty" role="status">正在加载商城订单…</p>');
+    }
+    try {
+      const pageRes = await signedFetch('POST', '/mall-orders/query', listQuery(mallFilter));
+      const items = pageRes?.items || [];
+      const total = pageRes?.total ?? items.length;
+      const filtered = hasActiveFilter(mallFilter);
+      const countText = filtered ? `筛选结果 ${total} 条` : `共 ${total} 条`;
+
+      const toolbar = `<div class="crm-toolbar">
+        ${canMallImport() ? control('导入商城 Excel / CSV', 'mall-import', '', 'primary-button') : ''}
+      </div>`;
+
+      const filters = `<form class="crm-filter-card" data-crm-mall-filter>
+        <label class="search-field">
+          <input type="search" name="keyword" data-crm-query value="${value(mallFilter.keyword)}" placeholder="搜索订单号、商品名称、物流单号或客户">
+        </label>
+        <div class="crm-filters">
+          <label>订单状态<select name="orderStatus">
+            <option value="">全部状态</option>
+            ${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}" ${mallFilter.orderStatus === k ? 'selected' : ''}>${v}</option>`).join('')}
+          </select></label>
+          <label>开始日期<input type="date" name="dateFrom" value="${value(mallFilter.dateFrom)}"></label>
+          <label>结束日期<input type="date" name="dateTo" value="${value(mallFilter.dateTo)}"></label>
+        </div>
+        <div class="crm-filter-summary">
+          <span data-crm-result-count>${countText}</span>
+          ${filtered ? '<button type="button" class="text-button" data-crm-reset-filters>重置筛选</button>' : ''}
+        </div>
+      </form>`;
+
+      const list = items.length ? `<div data-crm-list>${items.map(o => `<button type="button" class="crm-item-card" data-action="crm-mall-order" data-id="${value(o.id)}">
+        <div class="crm-item-head">
+          <b>${value(o.title)}</b>
+          <span class="crm-badge">${STATUS_LABELS[o.status] || o.status}</span>
+        </div>
+        <p class="crm-item-note">${value(o.businessDate)} · 客户：${value(o.customerName || '受保护客户')}</p>
+      </button>`).join('')}</div>` : '<p class="crm-empty">暂无符合条件的商城订单</p>';
+
+      const pager = pagerHtml(pageRes, 'mall-page');
+      showPage('商城订单', `${toolbar}${filters}${list}${pager}`, root => {
+        const form = root.querySelector('[data-crm-mall-filter]');
+        let timer = null;
+        const apply = () => {
+          mallFilter = {
+            ...mallFilter,
+            page: 1,
+            keyword: form.querySelector('[name=keyword]').value.trim(),
+            orderStatus: form.querySelector('[name=orderStatus]').value,
+            dateFrom: form.querySelector('[name=dateFrom]').value,
+            dateTo: form.querySelector('[name=dateTo]').value
+          };
+          void loadMallOrdersList(true);
+        };
+        form.querySelector('[name=keyword]')?.addEventListener('input', () => {
+          clearTimeout(timer);
+          timer = setTimeout(apply, 220);
+        });
+        form.addEventListener('submit', e => { e.preventDefault(); apply(); });
+        form.querySelectorAll('select, input[type=date]').forEach(el => el.addEventListener('change', apply));
+        root.querySelector('[data-crm-reset-filters]')?.addEventListener('click', () => {
+          mallFilter = defaultMallFilter();
+          void loadMallOrdersList(true);
+        });
+      });
+    } catch (error) {
+      showError('商城订单', error, 'mall-orders', '');
+    }
+  }
+
+  async function loadMallOrderDetail(id, skipPush = false) {
+    activeTab = 'mallOrders';
+    if (!skipPush) pushNav({ name: 'mall-order', id });
+    showPage('商城订单详情', '<p class="crm-empty" role="status">正在加载订单详情…</p>');
+    try {
+      const detail = await signedFetch('GET', `/mall-orders/${encodeURIComponent(id)}`);
+      const b = detail.business || {};
+      const s = detail.storeOrder || {};
+      const payments = detail.payments || [];
+
+      const toolbar = `<div class="crm-toolbar">
+        ${control('‹ 返回订单列表', 'mall-orders', '', 'soft-button')}
+        ${detail.canViewCustomer && b.customerId ? control('查看客户档案', 'customer', b.customerId, 'soft-button') : ''}
+      </div>`;
+
+      const hasAmounts = s.orderAmount != null || s.paidAmount != null || s.paymentStatusRaw != null;
+      const facts = `<section class="crm-section">
+        <header><h3>${value(b.title || s.productInfo || '商城订单')}</h3><span class="crm-badge">${STATUS_LABELS[b.status] || b.status}</span></header>
+        <dl class="crm-facts">
+          <div><dt>订单编号</dt><dd>${value(s.orderNo || b.id)}</dd></div>
+          <div><dt>交易流水</dt><dd>${value(s.tradeNo || '无')}</dd></div>
+          <div><dt>收货人</dt><dd>${value(s.consignee || '未填写')}</dd></div>
+          <div><dt>收货手机</dt><dd>${value(s.phone || '未填写')}</dd></div>
+          <div><dt>收货地址</dt><dd>${value(s.shippingAddress || '未填写')}</dd></div>
+          <div><dt>物流快递</dt><dd>${value([s.expressCompany, s.trackingNo].filter(Boolean).join(' · ') || '暂无物流')}</dd></div>
+          <div><dt>商品信息</dt><dd>${value(s.productInfo || b.title)}</dd></div>
+          <div><dt>订单状态</dt><dd>${value(s.orderStatusRaw || STATUS_LABELS[b.status] || b.status)}</dd></div>
+          <div><dt>下单时间</dt><dd>${value((s.orderedAt || b.businessDate || '').replace('T', ' '))}</dd></div>
+          ${s.orderAmount != null ? `<div><dt>订单金额</dt><dd>¥${fmtMoney(s.orderAmount)}</dd></div>` : ''}
+          ${s.paidAmount != null ? `<div><dt>实付金额</dt><dd>¥${fmtMoney(s.paidAmount)}</dd></div>` : ''}
+          ${s.paymentStatusRaw != null ? `<div><dt>支付状态</dt><dd>${value(s.paymentStatusRaw)}</dd></div>` : ''}
+        </dl>
+        ${!hasAmounts ? '<p class="crm-item-note">当前账号仅含基础物流查看权限，返还及订单金额字段已隐藏。</p>' : ''}
+      </section>`;
+
+      const paySection = payments.length ? `<section class="crm-section">
+        <header><h3>收款流水汇总</h3></header>
+        <dl class="crm-facts">${payments.map(p => `<div><dt>${REVENUE_STATUS_LABELS[p.status] || p.status}</dt><dd>¥${fmtMoney(p.amount)}</dd></div>`).join('')}</dl>
+      </section>` : '';
+
+      showPage('商城订单详情', `${toolbar}${facts}${paySection}`);
+    } catch (error) {
+      showError('商城订单详情', error, 'mall-order', id);
+    }
+  }
+
+  function showMallImportView(skipPush = false) {
+    activeTab = 'mallOrders';
+    if (!skipPush) pushNav({ name: 'mall-import', id: '' });
+    const html = `<div class="crm-toolbar">
+        ${control('‹ 返回商城订单', 'mall-orders', '', 'soft-button')}
+        ${control('下载 Excel 模板', 'download-template', '', 'soft-button')}
+      </div>
+      <section class="crm-section">
+        <header><h3>导入线上商城 Excel / CSV</h3></header>
+        <p class="crm-item-note">保持 20 列标准商城模板格式，同订单号与会员自动去重合并；如发现负金额等异常会整批回滚。</p>
+        <form class="crm-form" data-crm-import-form>
+          <label>选择 .xlsx 或 .csv 文件<input type="file" name="file" accept=".xlsx,.csv" required></label>
+          <p class="crm-error" role="alert" data-crm-form-error></p>
+          <div data-crm-import-status></div>
+          <div class="crm-toolbar"><button type="submit" class="primary-button">开始导入</button></div>
+        </form>
+      </section>`;
+
+    showPage('导入商城表格', html, root => {
+      const form = root.querySelector('[data-crm-import-form]');
+      const errEl = form.querySelector('[data-crm-form-error]');
+      const statusEl = form.querySelector('[data-crm-import-status]');
+      form.addEventListener('submit', async e => {
+        e.preventDefault();
+        errEl.textContent = '';
+        statusEl.innerHTML = '';
+        const file = form.querySelector('[name=file]')?.files?.[0];
+        if (!file) { errEl.textContent = '请先选择文件'; return; }
+        const mime = file.name.toLowerCase().endsWith('.csv')
+          ? 'text/csv;charset=UTF-8'
+          : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+        try {
+          const buf = await file.arrayBuffer();
+          const res = await signedFetch('POST', '/store/import', new Uint8Array(buf), { contentType: mime });
+          statusEl.innerHTML = `<div class="crm-section" role="status">
+            <h4>导入完成</h4>
+            <p>新增会员 ${res.membersCreated ?? 0} 条 · 更新会员 ${res.membersUpdated ?? 0} 条 · 新增订单 ${res.ordersCreated ?? 0} 条 · 更新订单 ${res.ordersUpdated ?? 0} 条</p>
+          </div>`;
+        } catch (error) {
+          if (error.code === 'APP_AUTH') {
+            showError('导入商城表格', error, 'mall-import', '');
+            return;
+          }
+          errEl.textContent = error.message || '导入失败';
+        }
+      });
+    });
+  }
+
+  // ======================== 4. 权限交接 (Quick Mobile Delegation & A -> B Handover) ========================
+
+  async function loadHandoverView(skipPush = false) {
+    activeTab = 'handover';
+    if (!skipPush) pushNav({ name: 'handover', id: '' });
+    showPage('权限交接', '<p class="crm-empty" role="status">正在加载权限与成员名单…</p>');
+    try {
+      permissionMeta = await signedFetch('GET', '/permissions/meta');
+      const usersList = permissionMeta?.manageableUsers || [];
+      const assignablePerms = permissionMeta?.assignablePermissions || [];
+      const assignableScopes = permissionMeta?.assignableScopes || ['ASSIGNED'];
+      const templates = permissionMeta?.templates || [];
+
+      const userOpts = usersList.map(u => `<option value="${value(u.id)}">${value(u.name)}${u.department ? ` (${value(u.department)})` : ''}</option>`).join('');
+      const scopeHint = permissionMeta?.departmentManager && !permissionMeta?.globalManager
+        ? '部门主管模式：仅可在自己持有权限和本部门成员（员工/团队长）范围内转授或移交，上级收权后将自动级联清理。'
+        : '全局管理模式：可配置成员细粒度权限包与执行 A → B 一键权限/客户移交。';
+
+      const html = `<section class="crm-section">
+          <header><h3>一键权限移交（A → B）</h3></header>
+          <p class="crm-item-note">${scopeHint}</p>
+          <form class="crm-form" data-crm-handover-form>
+            <label>原经办人 (A)<select name="fromUserId" required>${userOpts}</select></label>
+            <label>接任人 (B)<select name="toUserId" required>${userOpts}</select></label>
+            <label class="crm-check"><input type="checkbox" name="transferAll" checked>移交全部可交接权限及客户授权</label>
+            <div data-crm-handover-perms hidden>
+              <fieldset><legend>仅移交指定权限</legend>
+                ${assignablePerms.map(p => `<label class="crm-check"><input type="checkbox" name="handoverPerm" value="${value(p)}">${value(PERMISSION_LABELS[p] || p)}</label>`).join('')}
+              </fieldset>
+            </div>
+            <p class="crm-error" role="alert" data-crm-handover-err></p>
+            <div data-crm-handover-result></div>
+            <div class="crm-toolbar"><button type="submit" class="primary-button">确认移交</button></div>
+          </form>
+        </section>
+        <section class="crm-section">
+          <header><h3>快捷成员调权</h3></header>
+          <form class="crm-form" data-crm-quick-perm-form>
+            <label>选择成员<select name="targetUserId" required><option value="">请选择成员</option>${userOpts}</select></label>
+            <div data-crm-quick-perm-body><p class="crm-empty">选择成员后加载当前权限与可授范围</p></div>
+            <p class="crm-error" role="alert" data-crm-quick-err></p>
+            <div data-crm-quick-result></div>
+          </form>
+        </section>`;
+
+      showPage('权限交接', html, root => {
+        const hForm = root.querySelector('[data-crm-handover-form]');
+        const allBox = hForm.querySelector('[name=transferAll]');
+        const permsWrap = hForm.querySelector('[data-crm-handover-perms]');
+        const toSel = hForm.querySelector('[name=toUserId]');
+        if (usersList.length > 1 && toSel) toSel.selectedIndex = 1;
+        allBox?.addEventListener('change', () => { permsWrap.hidden = allBox.checked; });
+
+        hForm.addEventListener('submit', async e => {
+          e.preventDefault();
+          const errEl = hForm.querySelector('[data-crm-handover-err]');
+          const resEl = hForm.querySelector('[data-crm-handover-result]');
+          errEl.textContent = '';
+          resEl.innerHTML = '';
+          const payload = {
+            fromUserId: hForm.querySelector('[name=fromUserId]').value,
+            toUserId: hForm.querySelector('[name=toUserId]').value,
+            transferAll: allBox.checked,
+            permissions: allBox.checked ? [] : Array.from(hForm.querySelectorAll('[name=handoverPerm]:checked')).map(i => i.value),
+            customerIds: []
+          };
+          try {
+            const res = await signedFetch('POST', '/permissions/handover', payload);
+            resEl.innerHTML = `<p class="crm-empty" role="status">移交完成：权限 ${res.transferredPermissions} 项 · 客户授权 ${res.transferredCustomers} 个${res.cascadedRevocations ? ` · 级联清理 ${res.cascadedRevocations} 项` : ''}</p>`;
+            notify('权限移交完成');
+          } catch (error) { errEl.textContent = error.message || '移交失败'; }
+        });
+
+        const qForm = root.querySelector('[data-crm-quick-perm-form]');
+        const targetSel = qForm.querySelector('[name=targetUserId]');
+        const bodyBox = qForm.querySelector('[data-crm-quick-perm-body]');
+        const qErr = qForm.querySelector('[data-crm-quick-err]');
+        const qRes = qForm.querySelector('[data-crm-quick-result]');
+
+        targetSel?.addEventListener('change', async () => {
+          qErr.textContent = '';
+          qRes.innerHTML = '';
+          const uid = targetSel.value;
+          delete bodyBox.dataset.loadedMember;
+          if (!uid) { bodyBox.innerHTML = '<p class="crm-empty">选择成员后加载当前权限与可授范围</p>'; return; }
+          bodyBox.innerHTML = '<p class="crm-empty">正在读取成员权限…</p>';
+          try {
+            const detail = await signedFetch('GET', `/permissions/${encodeURIComponent(uid)}`);
+            if (targetSel.value !== uid) return;
+            bodyBox.dataset.loadedMember = uid;
+            const currentMap = new Map((detail.grants || []).map(g => [g.permission, g]));
+            const tplSel = templates.length ? `<label>套用预设模板<select name="tpl">
+              <option value="">不套用模板（手动勾选）</option>
+              ${templates.map(t => `<option value="${value(t.code)}">${value(t.label)}</option>`).join('')}
+            </select></label>` : '';
+            const permRows = assignablePerms.map(p => {
+              const grant = currentMap.get(p);
+              const cur = grant?.dataScope;
+              if (grant && permissionMeta.departmentManager &&
+                  (grant.grantSource !== 'DEPT_DELEGATED' || grant.grantedBy !== user()?.id)) {
+                return '<p>' + value(PERMISSION_LABELS[p] || p) + ' · ' + value(SCOPE_LABELS[cur] || cur) + '（上级授权，只读）</p>';
+              }
+              return `<div class="crm-usage-row">
+                <label class="crm-check"><input type="checkbox" name="permCheck" value="${value(p)}" ${cur ? 'checked' : ''}><b>${value(PERMISSION_LABELS[p] || p)}</b></label>
+                <select name="permScope:${value(p)}">${assignableScopes.map(s => `<option value="${value(s)}" ${(cur || 'ASSIGNED') === s ? 'selected' : ''}>${value(SCOPE_LABELS[s] || s)}</option>`).join('')}</select>
+              </div>`;
+            }).join('');
+            bodyBox.innerHTML = `${tplSel}${permRows}<div class="crm-toolbar"><button type="submit" class="primary-button">保存权限</button></div>`;
+            bodyBox.querySelector('[name=tpl]')?.addEventListener('change', ev => {
+              const t = templates.find(x => x.code === ev.target.value);
+              if (!t) return;
+              bodyBox.querySelectorAll('[name=permCheck]').forEach(cb => { cb.checked = false; });
+              for (const item of t.grants || []) {
+                const cb = bodyBox.querySelector(`[name=permCheck][value="${item.permission}"]`);
+                const sc = bodyBox.querySelector(`[name="permScope:${item.permission}"]`);
+                if (cb && sc) {
+                  cb.checked = true;
+                  if (assignableScopes.includes(item.dataScope)) sc.value = item.dataScope;
+                }
+              }
+            });
+          } catch (error) {
+            if (targetSel.value !== uid) return;
+            delete bodyBox.dataset.loadedMember;
+            bodyBox.innerHTML = '';
+            qErr.textContent = error.message || '读取失败';
+          }
+        });
+
+        qForm.addEventListener('submit', async e => {
+          e.preventDefault();
+          qErr.textContent = '';
+          qRes.innerHTML = '';
+          const uid = targetSel.value;
+          if (!uid || bodyBox.dataset.loadedMember !== uid) return;
+          const grants = Array.from(bodyBox.querySelectorAll('[name=permCheck]:checked')).map(cb => {
+            const p = cb.value;
+            const sc = bodyBox.querySelector(`[name="permScope:${p}"]`)?.value || 'ASSIGNED';
+            return { permission: p, dataScope: sc };
+          });
+          try {
+            const saved = await signedFetch('PUT', `/permissions/${encodeURIComponent(uid)}`, { grants });
+            qRes.innerHTML = `<p class="crm-empty" role="status">已保存 ${saved.grants?.length ?? grants.length} 项权限</p>`;
+            notify('成员权限已更新');
+          } catch (error) { qErr.textContent = error.message || '保存失败'; }
+        });
+      });
+    } catch (error) {
+      showError('权限交接', error, 'handover', '');
+    }
+  }
+
+  // ======================== 5. 导出、我的事项参与与动作分发 ========================
+
+  async function downloadTemplate() {
+    try {
+      const res = await signedFetch('GET', '/store/template', null, { contentType: '', rawResponse: true });
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const bridge = deviceBridge();
+      if (bridge?.saveTemplate) {
+        bridge.saveTemplate(encodeBase64Chunks(bytes), 'mall-orders-template.xlsx');
+        notify('已生成模板文件');
+        return;
+      }
+      const blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = 'mall-orders-template.xlsx';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    } catch (error) {
+      if (error.code === 'APP_AUTH') {
+        showError('导入商城表格', error, 'download-template', '');
+        return;
+      }
+      notify(error.message || '模板下载失败', true);
+    }
+  }
+
+  async function exportLedger() {
+    try {
+      const res = await signedFetch('GET', '/export', null, { contentType: '', rawResponse: true });
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const fileName = `潘多拉客户管理台账-${dateKey()}.xlsx`;
+      const bridge = deviceBridge();
+      if (bridge?.saveExport) {
+        bridge.saveExport(encodeBase64Chunks(bytes), fileName);
+        notify('已导出客户管理台账');
+        return;
+      }
+      const blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = fileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    } catch (error) {
+      if (error.code === 'APP_AUTH') {
+        showError('客户档案', error, 'export-ledger', '');
+        return;
+      }
+      notify(error.message || '导出失败', true);
+    }
+  }
+
+  function participationRange(preset) {
+    const today = new Date();
+    const y = today.getFullYear(), m = today.getMonth();
+    const start = { month: m, last: m - 1, quarter: m - m % 3, year: 0 }[preset];
+    const length = { month: 1, last: 1, quarter: 3, year: 12 }[preset];
+    return { from: dateKey(new Date(y, start, 1)), to: dateKey(new Date(y, start + length, 0)) };
+  }
+
+  function openParticipationModal() {
+    const signed = allowed();
+    const identity = token();
+    const presets = { month: '本月', last: '上月', quarter: '本季度', year: '本年', custom: '自定义' };
+    const options = (keys, labels) => keys.map(k => `<option value="${k}">${labels[k]}</option>`).join('');
+    open('我的事项参与', `<div class="crm-mobile">
+      <form class="crm-filter-card" data-crm-part-form>
+        <label class="search-field">
+          <input type="search" name="keyword" placeholder="搜索事项编号${signed ? '或名称' : ''}">
+        </label>
+        <div class="crm-part-presets" role="group" aria-label="参与时段">
+          ${Object.entries(presets).map(([key, label]) => `<button type="button" data-period="${key}">${label}</button>`).join('')}
+        </div>
+        <div class="crm-filters" data-custom-dates hidden>
+          <label>开始日期<input type="date" name="from"></label>
+          <label>结束日期<input type="date" name="to"></label>
+        </div>
+        <div class="crm-filters">
+          <label>事项分类<select name="kind"><option value="">全部分类</option>${options(SERVICE_KIND_KEYS, KIND_LABELS)}</select></label>
+          <label>事项状态<select name="status"><option value="">全部状态</option>${options(Object.keys(STATUS_LABELS), STATUS_LABELS)}</select></label>
+          <label>参与方式<select name="role"><option value="">全部方式</option><option value="own">经办</option><option value="co">协同</option></select></label>
+        </div>
+        <div class="crm-filter-summary">
+          <span data-crm-result-count aria-live="polite"></span>
+          <button type="button" class="text-button" data-crm-reset-filters>重置筛选</button>
+        </div>
+      </form>
+      <div data-part-results></div>
+    </div>`);
+    const form = document.querySelector('[data-crm-part-form]');
+    const fields = form.elements;
+    const count = form.querySelector('[data-crm-result-count]');
+    const results = form.nextElementSibling;
+    let revision = 0, rows = null, debounce, period;
+    const active = () => form.isConnected && form.closest('dialog')?.open && identity === token();
+
+    function render() {
+      if (!active() || !rows) return;
+      const search = fields.keyword.value.trim().toLowerCase();
+      const showTitle = i => signed && allowed() && i.canOpenDetail;
+      const list = rows.filter(i => (!fields.kind.value || i.kind === fields.kind.value)
+        && (!fields.status.value || i.status === fields.status.value)
+        && (!fields.role.value || fields.role.value === (i.responsible ? 'own' : 'co'))
+        && (!search || [i.businessNumber, showTitle(i) && i.title].some(v => v && v.toLowerCase().includes(search))));
+      const own = list.filter(i => i.responsible).length;
+      const filtered = search || fields.kind.value || fields.status.value || fields.role.value || period !== 'year';
+      count.textContent = `${filtered ? '筛选结果' : '共'} ${list.length} 条`;
+      const cards = list.map(i => {
+        const inner = `<div class="crm-item-head">
+            <b>${value(i.businessNumber)}</b>
+            <span class="crm-badge">${value(KIND_LABELS[i.kind] || i.kind)}</span>
+            <span class="crm-badge">${value(STATUS_LABELS[i.status] || i.status)}</span>
+            <span class="crm-badge">${i.responsible ? '经办' : '协同'}</span>
+          </div>
+          <p class="crm-item-note">${[showTitle(i) && i.title, i.businessDate].filter(Boolean).map(v => value(v)).join(' · ')}</p>`;
+        return showTitle(i)
+          ? `<button type="button" class="crm-item-card" data-action="crm-open-service-item" data-id="${value(i.businessId)}">${inner}</button>`
+          : `<div class="crm-item-card">${inner}</div>`;
+      }).join('');
+      results.innerHTML = `<div class="crm-part-summary">
+        <div><span>经办事项</span><strong>${own} 场</strong></div>
+        <div><span>协同参与</span><strong>${list.length - own} 场</strong></div>
+      </div><div data-crm-list>${cards || '<p class="crm-empty">暂无符合条件的事项参与记录</p>'}</div>`;
+    }
+
+    async function loadRange() {
+      const current = ++revision;
+      rows = null;
+      count.textContent = '';
+      const from = fields.from.value, to = fields.to.value;
+      if (!from || !to || from > to) {
+        results.innerHTML = `<p class="crm-error" role="alert">${!from || !to ? '请选择开始和结束日期' : '开始日期不能晚于结束日期'}</p>`;
+        return;
+      }
+      results.innerHTML = '<p role="status">正在加载我的事项参与…</p>';
+      try {
+        const data = signed
+          ? await signedFetch('POST', '/participation/me', { from, to })
+          : await api(`/crm/participation/me?from=${from}&to=${to}`);
+        if (!active() || current !== revision) return;
+        rows = Array.isArray(data) ? data : [];
+        render();
+      } catch (error) {
+        if (!active() || current !== revision) return;
+        const expired = error?.code === 'APP_AUTH';
+        if (expired) sessionId = '';
+        results.innerHTML = `<p class="crm-error" role="alert">${expired ? 'App 授权已失效，请重新授权。' : '加载失败，请检查网络或日期后重试。'}</p>
+          <button type="button" class="primary-button">${expired ? '重新授权并重试' : '重试'}</button>`;
+        results.querySelector('button').addEventListener('click', loadRange);
+      }
+    }
+
+    function selectPeriod(key) {
+      period = key;
+      for (const b of form.querySelectorAll('[data-period]')) b.setAttribute('aria-pressed', String(key === b.dataset.period));
+      form.querySelector('[data-custom-dates]').hidden = key !== 'custom';
+      if (key === 'custom') return render();
+      const range = participationRange(key);
+      fields.from.value = range.from;
+      fields.to.value = range.to;
+      void loadRange();
+    }
+    form.addEventListener('submit', e => { e.preventDefault(); render(); });
+    fields.keyword.addEventListener('input', () => {
+      clearTimeout(debounce);
+      debounce = setTimeout(render, 220);
+    });
+    form.addEventListener('change', e => {
+      if (e.target.type === 'date') void loadRange();
+      else render();
+    });
+    for (const b of form.querySelectorAll('[data-period]')) {
+      b.addEventListener('click', () => { if (period !== b.dataset.period) selectPeriod(b.dataset.period); });
+    }
+    form.querySelector('[data-crm-reset-filters]').addEventListener('click', () => {
+      form.reset();
+      selectPeriod('year');
+    });
+    selectPeriod('year');
+  }
+
+  async function runAction(name, id = '', skipPush = false) {
+    if (name === 'participation') return openParticipationModal();
+    if (name === 'reset-list') {
+      if (id === 'customers') customerFilter = defaultCustomerFilter();
+      else if (id === 'service-items') itemFilter = defaultItemFilter();
+      else if (id === 'mall-orders') mallFilter = defaultMallFilter();
+      else return;
+      return runAction(id, '', true);
+    }
+    if (name === 'reauth') {
+      sessionId = '';
+      const pending = lastFailedAction || { name: availableTabs()[0]?.[2] || 'customers', id: '' };
+      lastFailedAction = null;
+      return runAction(pending.name, pending.id, true);
+    }
+    if (name === 'back') { back(); return; }
+    if (name === 'customers') return loadCustomersList(skipPush);
+    if (name === 'cust-page-prev') { customerFilter.page = Math.max(1, customerFilter.page - 1); return loadCustomersList(true); }
+    if (name === 'cust-page-next') { customerFilter.page += 1; return loadCustomersList(true); }
+    if (name === 'customer') return loadCustomerDetail(id, skipPush);
+    if (name === 'new-customer') return showCustomerForm('');
+    if (name === 'edit-customer') return showCustomerForm(id);
+    if (name === 'new-membership') return showMembershipForm(`${id}::`);
+    if (name === 'edit-membership') return showMembershipForm(id);
+    if (name === 'new-entitlement') return showEntitlementForm(id);
+    if (name === 'redeem') return showRedeemForm(id);
+    if (name === 'complete-usage') {
+      const [cid, uid] = String(id).split('::');
+      try {
+        await signedFetch('PUT', `/customers/${encodeURIComponent(cid)}/usage/${encodeURIComponent(uid)}`, { serviceStatus: 'COMPLETED' });
+        return loadCustomerDetail(cid, true);
+      } catch (error) { return notify(error.message || '操作失败', true); }
+    }
+    if (name === 'void-usage') {
+      const [cid, uid] = String(id).split('::');
+      try {
+        await signedFetch('PUT', `/customers/${encodeURIComponent(cid)}/usage/${encodeURIComponent(uid)}`, { voided: true, voidReason: '移动端撤销核销' });
+        return loadCustomerDetail(cid, true);
+      } catch (error) { return notify(error.message || '撤销失败', true); }
+    }
+    if (name === 'service-items' || name === 'business-list') return loadServiceItemsList(skipPush);
+    if (name === 'item-page-prev') { itemFilter.page = Math.max(1, itemFilter.page - 1); return loadServiceItemsList(true); }
+    if (name === 'item-page-next') { itemFilter.page += 1; return loadServiceItemsList(true); }
+    if (name === 'service-item') return loadServiceItemDetail(id, skipPush);
+    if (name === 'business') {
+      try {
+        await signedFetch('GET', `/service-items/${encodeURIComponent(id)}`);
+        return loadServiceItemDetail(id, skipPush);
+      } catch (err) {
+        if (err?.code === 'APP_AUTH') { showError('服务事项详情', err, 'business', id); return; }
+        return loadMallOrderDetail(id, skipPush);
+      }
+    }
+    if (name === 'new-service-item') return showServiceItemForm(id || '');
+    if (name === 'edit-service-item') return showServiceItemForm(`edit:${id}`);
+    if (name === 'delete-service-item') {
+      try {
+        await signedFetch('DELETE', `/service-items/${encodeURIComponent(id)}`);
+        notify('已删除服务事项');
+        return loadServiceItemsList(true);
+      } catch (error) { return notify(error.message || '删除失败', true); }
+    }
+    if (name === 'mall-orders') return loadMallOrdersList(skipPush);
+    if (name === 'mall-page-prev') { mallFilter.page = Math.max(1, mallFilter.page - 1); return loadMallOrdersList(true); }
+    if (name === 'mall-page-next') { mallFilter.page += 1; return loadMallOrdersList(true); }
+    if (name === 'mall-order') return loadMallOrderDetail(id, skipPush);
+    if (name === 'mall-import') return showMallImportView(skipPush);
+    if (name === 'download-template') return downloadTemplate();
+    if (name === 'export-ledger') return exportLedger();
+    if (name === 'handover') return loadHandoverView(skipPush);
+    return enter();
+  }
+
+  function action(name, id = '') {
+    return runAction(name, id, false);
+  }
+
+  return { allowed, updateAccess, revokeSession, reset, markup, mount, enter, dismiss, back, action };
 }

@@ -31,9 +31,9 @@ function directReviewers(actor) {
   const role = (...roles) => user => roles.includes(user.role);
   if (role('员工','EMPLOYEE')(actor)) {
     const leads = same(role('团队长','TEAM_LEAD'));
-    return leads.length ? leads : same(role('部门负责人','DEPT_MANAGER'));
+    return leads.length ? leads : same(role('部门主管','部门负责人','DEPT_MANAGER'));
   }
-  if (role('团队长','TEAM_LEAD')(actor)) return same(role('部门负责人','DEPT_MANAGER'));
+  if (role('团队长','TEAM_LEAD')(actor)) return same(role('部门主管','部门负责人','DEPT_MANAGER'));
   return members.filter(user => isGlobal(user));
 }
 

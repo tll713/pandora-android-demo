@@ -1,0 +1,884 @@
+package com.pandora.server;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.pandora.server.crm.CrmAppSessions;
+import com.pandora.server.crm.CrmStaffService;
+import com.pandora.server.model.User;
+import com.pandora.server.repository.UserRepository;
+import com.pandora.server.service.AuthService;
+import com.pandora.server.service.NotificationService;
+import org.apache.poi.ss.usermodel.Row;
+import org.apache.poi.ss.usermodel.Sheet;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.jdbc.Sql;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.security.spec.ECGenParameterSpec;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.*;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+@SpringBootTest(properties = {
+        "spring.datasource.url=jdbc:h2:mem:company-ops-rbac;MODE=MySQL;DB_CLOSE_DELAY=-1",
+        "spring.datasource.driver-class-name=org.h2.Driver",
+        "spring.datasource.username=sa",
+        "spring.datasource.password=",
+        "spring.jpa.hibernate.ddl-auto=create-drop",
+        "spring.sql.init.mode=never",
+        "pandora.crm.reminders-cron=-",
+        "logging.level.root=WARN",
+        "pandora.crm.android-signers=6520cc6e961fe34caaf4a0d2cc4b4736ce2a000db4768a3e1aa14faddbd2499e"
+})
+@AutoConfigureMockMvc
+@ActiveProfiles("test")
+@Sql(scripts = "/crm-schema.sql", executionPhase = Sql.ExecutionPhase.BEFORE_TEST_CLASS)
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class CompanyOpsOnboardingRbacAndVisibilityTest {
+
+    static final Path tempStorageDir;
+    static {
+        try {
+            tempStorageDir = Files.createTempDirectory("pandora-co-storage-");
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @DynamicPropertySource
+    static void registerStorageProps(DynamicPropertyRegistry registry) {
+        registry.add("pandora.storage.local-dir", () -> tempStorageDir.toAbsolutePath().toString());
+    }
+
+    @Autowired MockMvc mvc;
+    @Autowired ObjectMapper json;
+    @Autowired UserRepository users;
+    @Autowired PasswordEncoder passwords;
+    @Autowired AuthService auth;
+    @Autowired CrmAppSessions sessions;
+    @Autowired CrmStaffService staffService;
+    @Autowired NotificationService notifications;
+    @Autowired JdbcClient db;
+    @Autowired com.pandora.server.service.TaskService taskService;
+
+    private final Map<String, String> tokens = new HashMap<>();
+    private final Map<String, Device> devices = new HashMap<>();
+    private record Device(String id, PrivateKey privateKey) {}
+    private static final String APP = "/api/app/crm";
+    private final LocalDate today = LocalDate.now(ZoneId.of("Asia/Shanghai"));
+    private final byte[] validPdf = "%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF".getBytes(StandardCharsets.UTF_8);
+
+    @BeforeAll
+    void setupAccounts() throws Exception {
+        db.sql("""
+                CREATE TABLE IF NOT EXISTS write_receipts (
+                    receipt_key VARCHAR(64) PRIMARY KEY, body_hash VARCHAR(64) NOT NULL, resource_id VARCHAR(60)
+                )
+                """).update();
+        createSeedUser("co-founder", "创始人甲", "管理中心", User.Role.FOUNDER, "13910000001", "110101198501010011");
+        createSeedUser("co-admin", "管理员甲", "管理中心", User.Role.ADMIN, "13910000002", "110101198601010012");
+        createSeedUser("co-partner", "合伙人甲", "战略发展部", User.Role.PARTNER, "13910000003", "110101198701010013");
+        createSeedUser("co-hr", "人事专员甲", "人力行政部", User.Role.EMPLOYEE, "13910000004", "110101199101010014");
+        createSeedUser("co-dept-a", "市场主管", "市场一部", User.Role.DEPT_MANAGER, "13910000005", "110101198801010015");
+        createSeedUser("co-sub-a", "市场专员甲", "市场一部", User.Role.EMPLOYEE, "13910000006", "110101199201010016");
+        createSeedUser("co-dept-b", "运营员工乙", "市场二部", User.Role.EMPLOYEE, "13910000007", "110101199301010017");
+        createSeedUser("co-rebate", "返还核对员", "财务结算部", User.Role.EMPLOYEE, "13910000008", "110101199401010018");
+        createSeedUser("co-basic", "基础客服员", "客服中心", User.Role.EMPLOYEE, "13910000009", "110101199501010019");
+
+        // co-hr gets HR_ONBOARDING
+        grantGlobal("co-hr", List.of(Map.of("permission", "HR_ONBOARDING", "dataScope", "ALL")));
+        // co-dept-a gets CUSTOMER_MANAGE(DEPARTMENT) + SERVICE_ITEM_MANAGE(DEPARTMENT)
+        grantGlobal("co-dept-a", List.of(
+                Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "DEPARTMENT"),
+                Map.of("permission", "SERVICE_ITEM_MANAGE", "dataScope", "DEPARTMENT")
+        ));
+        // co-rebate (Tier 3)
+        grantGlobal("co-rebate", List.of(
+                Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "ALL"),
+                Map.of("permission", "MALL_ORDER_VIEW", "dataScope", "ALL"),
+                Map.of("permission", "REBATE_AMOUNT_VIEW", "dataScope", "ALL")
+        ));
+        // co-basic (Tier 4)
+        grantGlobal("co-basic", List.of(
+                Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "ALL"),
+                Map.of("permission", "MALL_ORDER_VIEW", "dataScope", "ALL")
+        ));
+    }
+
+    private void createSeedUser(String id, String name, String dept, User.Role role, String phone, String idNo) throws Exception {
+        User u = new User();
+        u.setId(id);
+        u.setName(name);
+        u.setDepartment(dept);
+        u.setRole(role);
+        u.setPhone(phone);
+        u.setGender("女");
+        u.setIdNumber(idNo);
+        u.setAvatar(name.substring(name.length() - 1));
+        u.setColor("green");
+        u.setEnabled(true);
+        String pw = "Pass-" + id + "-2026!";
+        u.setPasswordHash(passwords.encode(pw));
+        users.saveAndFlush(u);
+        tokens.put(id, auth.authenticate(phone, pw));
+        registerDevice(id);
+    }
+
+    @AfterAll
+    void cleanupTempStorage() {
+        try (var s = Files.walk(tempStorageDir)) {
+            s.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (Exception ignored) {}
+            });
+        } catch (Exception ignored) {}
+    }
+
+    private void grantGlobal(String userId, List<Map<String, String>> grants) throws Exception {
+        req("PUT", "/api/crm/permissions/" + userId, "co-admin", Map.of("grants", grants)).andExpect(status().isOk());
+    }
+
+    // ======================== 1. 原子入职建号 + 无固定期限合同 + 回滚删 PDF ========================
+
+    @Test
+    void atomicOnboardingEnforcesPdfContractsRoleBoundaryAndCompensationCleanup() throws Exception {
+        // Missing PDF rejected -> zero user created
+        Map<String, Object> badPayload = new LinkedHashMap<>();
+        badPayload.put("name", "缺件新员工");
+        badPayload.put("phone", "13899000001");
+        badPayload.put("gender", "男");
+        badPayload.put("idNumber", "110101199901010011");
+        badPayload.put("department", "市场一部");
+        badPayload.put("role", "EMPLOYEE");
+        badPayload.put("positionName", "商务专员");
+        badPayload.put("hiredOn", today.toString());
+        badPayload.put("contractType", "LABOR");
+        badPayload.put("contractTitle", "劳动合同-缺件");
+        badPayload.put("startsOn", today.toString());
+        badPayload.put("endsOn", null);
+        badPayload.put("indefinite", true);
+        mvc.perform(multipart("/api/hr/onboarding")
+                        .part(new org.springframework.mock.web.MockPart("payload", json.writeValueAsBytes(badPayload)))
+                        .header("Authorization", bearer("co-hr")))
+                .andExpect(status().isBadRequest());
+        assertEquals(0L, countUsersByPhone("13899000001"));
+
+        // Non-PDF file rejected -> zero user/file created
+        long filesBefore = countStoredFiles();
+        mvc.perform(multipart("/api/hr/onboarding")
+                        .file(new MockMultipartFile("contractFile", "fake.pdf", "application/pdf",
+                                "not-a-pdf-content".getBytes(StandardCharsets.UTF_8)))
+                        .part(new org.springframework.mock.web.MockPart("payload", json.writeValueAsBytes(badPayload)))
+                        .header("Authorization", bearer("co-hr")))
+                .andExpect(status().isBadRequest());
+        assertEquals(0L, countUsersByPhone("13899000001"));
+        assertEquals(filesBefore, countStoredFiles());
+
+        // HR_ONBOARDING holder cannot create ADMIN, FOUNDER, or DEPT_MANAGER, nor grant FINANCE_MANAGE/ALL
+        Map<String, Object> escalateRole = new LinkedHashMap<>(badPayload);
+        escalateRole.put("phone", "13899000002");
+        escalateRole.put("idNumber", "110101199901010022");
+        escalateRole.put("role", "DEPT_MANAGER");
+        mvc.perform(multipart("/api/hr/onboarding")
+                        .file(new MockMultipartFile("contractFile", "signed.pdf", "application/pdf", validPdf))
+                        .part(new org.springframework.mock.web.MockPart("payload", json.writeValueAsBytes(escalateRole)))
+                        .header("Authorization", bearer("co-hr")))
+                .andExpect(status().isForbidden());
+        assertEquals(filesBefore, countStoredFiles());
+
+        Map<String, Object> escalatePerm = new LinkedHashMap<>(badPayload);
+        escalatePerm.put("phone", "13899000003");
+        escalatePerm.put("idNumber", "110101199901010033");
+        escalatePerm.put("initialPermissions", List.of(Map.of("permission", "FINANCE_MANAGE", "dataScope", "ALL")));
+        mvc.perform(multipart("/api/hr/onboarding")
+                        .file(new MockMultipartFile("contractFile", "signed.pdf", "application/pdf", validPdf))
+                        .part(new org.springframework.mock.web.MockPart("payload", json.writeValueAsBytes(escalatePerm)))
+                        .header("Authorization", bearer("co-hr")))
+                .andExpect(status().isForbidden());
+        // Verify orphan stored PDF was deleted on transaction rollback
+        assertEquals(filesBefore, countStoredFiles());
+        assertEquals(0L, countUsersByPhone("13899000003"));
+
+        // Duplicate phone DB failure also triggers compensation cleanup (no orphan PDF!)
+        Map<String, Object> dupPhone = new LinkedHashMap<>(badPayload);
+        dupPhone.put("phone", "13910000006"); // belongs to co-sub-a
+        dupPhone.put("idNumber", "110101199901010044");
+        mvc.perform(multipart("/api/hr/onboarding")
+                        .file(new MockMultipartFile("contractFile", "signed.pdf", "application/pdf", validPdf))
+                        .part(new org.springframework.mock.web.MockPart("payload", json.writeValueAsBytes(dupPhone)))
+                        .header("Authorization", bearer("co-hr")))
+                .andExpect(status().isBadRequest());
+        assertEquals(filesBefore, countStoredFiles());
+
+        // Happy path: HR creates a PARTNER with indefinite SHAREHOLDER agreement & initial OPS permission
+        Map<String, Object> okInput = new LinkedHashMap<>();
+        okInput.put("name", "周新合伙人");
+        okInput.put("phone", "13899000099");
+        okInput.put("gender", "女");
+        okInput.put("idNumber", "110101199001010099");
+        okInput.put("department", "战略发展部");
+        okInput.put("role", "PARTNER");
+        okInput.put("positionName", "高级合伙人");
+        okInput.put("hiredOn", today.toString());
+        okInput.put("duties", "产业协同与客户资源引入");
+        okInput.put("contractType", "SHAREHOLDER");
+        okInput.put("contractTitle", "合伙及股东长期协议");
+        okInput.put("startsOn", today.toString());
+        okInput.put("endsOn", null);
+        okInput.put("indefinite", true);
+        okInput.put("initialPermissions", List.of(
+                Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "ASSIGNED")
+        ));
+        String onboardResp = mvc.perform(multipart("/api/hr/onboarding")
+                        .file(new MockMultipartFile("contractFile", "partner-agreement.pdf", "application/pdf", validPdf))
+                        .part(new org.springframework.mock.web.MockPart("payload", json.writeValueAsBytes(okInput)))
+                        .header("Authorization", bearer("co-hr")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.role").value("PARTNER"))
+                .andExpect(jsonPath("$.temporaryPassword").isNotEmpty())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        JsonNode created = json.readTree(onboardResp);
+        String newUserId = created.get("userId").asText();
+        String contractId = created.get("contractId").asText();
+
+        // Contract stored PDF downloads cleanly & indefinite contract is excluded from expiring alerts
+        req("GET", "/api/crm/contracts/" + contractId + "/file", "co-hr", null).andExpect(status().isOk());
+        req("GET", "/api/crm/contracts/expiring", "co-hr", null)
+                .andExpect(jsonPath("$[?(@.id == '" + contractId + "')]").isEmpty());
+        staffService.remindExpiringContracts();
+        assertTrue(notifications.listOwn("co-hr").stream().noneMatch(n -> contractId.equals(n.getTargetId())));
+
+        // Staff detail shows indefinite/active contract and overview shows INDEFINITE status and missingContractPdf=false
+        req("GET", "/api/crm/staff/" + newUserId, "co-hr", null)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.contracts[0].indefinite").value(true))
+                .andExpect(jsonPath("$.contracts[0].contractType").value("SHAREHOLDER"))
+                .andExpect(jsonPath("$.contracts[0].active").value(true));
+
+        String staffListJson = req("GET", "/api/crm/staff", "co-hr", null)
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        JsonNode onboardedStaff = null;
+        for (JsonNode s : json.readTree(staffListJson)) {
+            if (newUserId.equals(s.path("id").asText())) {
+                onboardedStaff = s;
+                break;
+            }
+        }
+        assertNotNull(onboardedStaff);
+        assertEquals("INDEFINITE", onboardedStaff.path("contractStatus").asText());
+        assertFalse(onboardedStaff.path("missingContractPdf").asBoolean());
+    }
+
+    // ======================== 2. 离职停用一键交接与非阻断 + 合同归档 ========================
+
+    @Test
+    void offboardWithCustomerGrantsSucceedsTransfersToSuccessorArchivesContractsAndRevokesJwt() throws Exception {
+        // Onboard temporary employee + contract
+        Map<String, Object> input = new LinkedHashMap<>();
+        input.put("name", "离职交接测试员");
+        input.put("phone", "13899000101");
+        input.put("gender", "男");
+        input.put("idNumber", "110101199101010101");
+        input.put("department", "市场一部");
+        input.put("role", "EMPLOYEE");
+        input.put("positionName", "客户顾问");
+        input.put("hiredOn", today.toString());
+        input.put("contractType", "LABOR");
+        input.put("contractTitle", "劳动合同-即将离职");
+        input.put("startsOn", today.minusMonths(2).toString());
+        input.put("endsOn", today.plusMonths(10).toString());
+        input.put("indefinite", false);
+        input.put("initialPermissions", List.of(
+                Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "ASSIGNED")
+        ));
+        JsonNode emp = json.readTree(mvc.perform(multipart("/api/hr/onboarding")
+                        .file(new MockMultipartFile("contractFile", "emp.pdf", "application/pdf", validPdf))
+                        .part(new org.springframework.mock.web.MockPart("payload", json.writeValueAsBytes(input)))
+                        .header("Authorization", bearer("co-admin")))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8));
+        String leavingId = emp.get("userId").asText();
+        String leavingContractId = emp.get("contractId").asText();
+        String leavingJwt = auth.authenticate("13899000101", emp.get("temporaryPassword").asText());
+
+        // Grant a customer directly to leavingId
+        String custId = id("POST", APP + "/customers", "co-admin", Map.of(
+                "name", "交接测试客户", "type", "PERSON", "department", "市场一部", "grantedUserIds", List.of(leavingId)));
+
+        // Offboard leavingId with handover to co-sub-a + archiveActiveContracts=true
+        req("POST", "/api/hr/users/" + leavingId + "/offboard", "co-admin",
+                Map.of("successorUserId", "co-sub-a", "archiveActiveContracts", true))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.transferredPermissions").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)))
+                .andExpect(jsonPath("$.transferredCustomers").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
+
+        // co-sub-a now holds the transferred customer grant
+        long subGrant = db.sql("SELECT COUNT(*) FROM crm_customer_grants WHERE customer_id=? AND user_id=?")
+                .params(custId, "co-sub-a").query(Long.class).single();
+        assertEquals(1L, subGrant);
+
+        // leavingId has 0 grants, archived contract (active=false), and invalidated JWT (401)
+        assertEquals(0L, db.sql("SELECT COUNT(*) FROM crm_permission_grants WHERE user_id=?").param(leavingId).query(Long.class).single());
+        assertEquals(0L, db.sql("SELECT COUNT(*) FROM crm_customer_grants WHERE user_id=?").param(leavingId).query(Long.class).single());
+        assertFalse(db.sql("SELECT active FROM crm_contracts WHERE id=?").param(leavingContractId).query(Boolean.class).single());
+        mvc.perform(get("/api/crm/access").header("Authorization", "Bearer " + leavingJwt)).andExpect(status().isUnauthorized());
+    }
+
+    // ======================== 3. 动态解耦 + 分级转授 + 级联失效 + 一键移交 ========================
+
+    @Test
+    void partnerZeroHardcodeDepartmentDelegationCascadeRevocationAndHandover() throws Exception {
+        // Partner defaults to ZERO permissions
+        req("GET", "/api/crm/access", "co-partner", null)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.permissions.length()").value(0));
+
+        // Create a dedicated dept manager & subordinate in 市场一部 for cascade test
+        User mgr = new User();
+        mgr.setId("co-mgr-temp");
+        mgr.setName("临时主管");
+        mgr.setDepartment("市场一部");
+        mgr.setRole(User.Role.DEPT_MANAGER);
+        mgr.setPhone("13910000077");
+        mgr.setGender("男");
+        mgr.setIdNumber("110101198801010077");
+        mgr.setAvatar("管");
+        mgr.setColor("green");
+        mgr.setPasswordHash(passwords.encode("MgrPass123!"));
+        users.saveAndFlush(mgr);
+        tokens.put("co-mgr-temp", auth.authenticate("13910000077", "MgrPass123!"));
+
+        grantGlobal("co-mgr-temp", List.of(
+                Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "DEPARTMENT"),
+                Map.of("permission", "SERVICE_ITEM_MANAGE", "dataScope", "DEPARTMENT")
+        ));
+
+        var global = List.of(Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "ALL"));
+        grantGlobal("co-sub-a", global);
+        req("PUT", "/api/crm/permissions/co-sub-a", "co-mgr-temp", Map.of("grants", List.of()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.grants[0].grantSource").value("GLOBAL"))
+                .andExpect(jsonPath("$.grants[0].dataScope").value("ALL"));
+        grantGlobal("co-sub-a", List.of());
+        // Dept manager delegates subset (CUSTOMER_MANAGE / ASSIGNED) to same-department subordinate co-sub-a -> DEPT_DELEGATED
+        req("PUT", "/api/crm/permissions/co-sub-a", "co-mgr-temp", Map.of(
+                "grants", List.of(Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "ASSIGNED"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.grants[0].grantSource").value("DEPT_DELEGATED"));
+
+        // Dept manager cannot delegate HR_ONBOARDING, LOTTERY_METRICS_VIEW, MALL_IMPORT, or FINANCE_MANAGE, nor cross-dept (co-dept-b)
+        req("PUT", "/api/crm/permissions/co-sub-a", "co-mgr-temp", Map.of(
+                "grants", List.of(Map.of("permission", "HR_ONBOARDING", "dataScope", "DEPARTMENT"))))
+                .andExpect(status().isForbidden());
+        req("PUT", "/api/crm/permissions/co-sub-a", "co-mgr-temp", Map.of(
+                "grants", List.of(Map.of("permission", "LOTTERY_METRICS_VIEW", "dataScope", "DEPARTMENT"))))
+                .andExpect(status().isForbidden());
+        req("PUT", "/api/crm/permissions/co-dept-b", "co-mgr-temp", Map.of(
+                "grants", List.of(Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "ASSIGNED"))))
+                .andExpect(status().isForbidden());
+
+        // Move co-mgr-temp out of 市场一部 via PUT /api/hr/users -> cascade-revokes co-sub-a's DEPT_DELEGATED grant!
+        req("PUT", "/api/hr/users/co-mgr-temp", "co-admin", Map.of(
+                "name", "临时主管", "phone", "13910000077", "gender", "男", "idNumber", "110101198801010077",
+                "department", "市场二部", "role", "DEPT_MANAGER", "enabled", true))
+                .andExpect(status().isOk());
+        long remainingDelegated = db.sql("SELECT COUNT(*) FROM crm_permission_grants WHERE user_id='co-sub-a' AND grant_source='DEPT_DELEGATED'")
+                .query(Long.class).single();
+        assertEquals(0L, remainingDelegated);
+
+        // One-click A -> B handover via /api/crm/permissions/handover
+        grantGlobal("co-dept-b", List.of(Map.of("permission", "SERVICE_ITEM_MANAGE", "dataScope", "DEPARTMENT")));
+        req("POST", "/api/crm/permissions/handover", "co-admin", Map.of(
+                "fromUserId", "co-dept-b", "toUserId", "co-partner", "transferAll", true))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.transferredPermissions").value(1));
+        req("GET", "/api/crm/access", "co-partner", null)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.permissions[0]").value("SERVICE_ITEM_MANAGE"));
+    }
+
+    // ======================== 4. 去“业务”化拆分与 4 类来源财务记账 ========================
+
+    @Test
+    void serviceItemsExcludeMallOrdersAllowOptionalCustomerAndFinanceSupportsFourSources() throws Exception {
+        // Optional customerId + OTHER category works with SX- prefix
+        String itemId = id("POST", APP + "/service-items", "co-dept-a", Map.of(
+                "kind", "OTHER", "title", "无特定客户周年庆沙龙筹备",
+                "businessDate", today.toString(), "status", "PLANNED",
+                "participants", List.of("co-sub-a"), "notes", "公开筹备事项"));
+        assertEquals(0, db.sql("SELECT COUNT(*) FROM crm_business WHERE id=? AND customer_id IS NOT NULL")
+                .param(itemId).query(Long.class).single().longValue());
+        req("GET", APP + "/service-items/" + itemId, "co-dept-a", null)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.business.itemNumber").value(org.hamcrest.Matchers.startsWith("SX-")))
+                .andExpect(jsonPath("$.business.customerId").isEmpty());
+
+        // Attempting MALL_ORDER via /service-items is rejected (400)
+        req("POST", APP + "/service-items", "co-admin", Map.of(
+                "kind", "MALL_ORDER", "title", "企图混入订单",
+                "businessDate", today.toString(), "status", "COMPLETED", "participants", List.of()))
+                .andExpect(status().isBadRequest());
+
+        // /participation/me includes SX- service item and excludes MALL_ORDER
+        String partJson = req("POST", APP + "/participation/me", "co-dept-a",
+                Map.of("from", today.minusDays(1).toString(), "to", today.plusDays(1).toString()))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertTrue(partJson.contains("SX-"));
+        assertFalse(partJson.contains("MALL_ORDER"));
+
+        // 4-source revenue: MEMBERSHIP_FEE (customerId, null businessId) & OTHER (description, null businessId/customerId)
+        String custId = id("POST", APP + "/customers", "co-admin", Map.of("name", "会费客户", "type", "PERSON", "department", "市场一部"));
+        req("POST", "/api/crm/revenue", "co-admin", Map.of(
+                "sourceType", "MEMBERSHIP_FEE", "customerId", custId, "entryDate", today.toString(),
+                "amount", "2980.00", "status", "RECEIVED", "referenceNo", "FEE-2026-01", "description", "年费会员收款"))
+                .andExpect(status().isOk());
+        req("POST", "/api/crm/revenue", "co-admin", Map.of(
+                "sourceType", "OTHER", "entryDate", today.toString(),
+                "amount", "1500.00", "status", "RECEIVED", "referenceNo", "OTH-2026-01", "description", "场地合作赞助款"))
+                .andExpect(status().isOk());
+        // Phone number guard in description
+        req("POST", "/api/crm/revenue", "co-admin", Map.of(
+                "sourceType", "OTHER", "entryDate", today.toString(),
+                "amount", "100.00", "status", "RECEIVED", "referenceNo", "OTH-2026-02", "description", "联系13800138000"))
+                .andExpect(status().isBadRequest());
+
+        req("GET", "/api/crm/revenue?from=" + today + "&to=" + today + "&sourceType=MEMBERSHIP_FEE", "co-admin", null)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.entries[0].sourceType").value("MEMBERSHIP_FEE"));
+    }
+
+    // ======================== 5. 四层敏感字段裁剪 + Web 脱敏概览 + 导出列裁剪 ========================
+
+    @Test
+    void fourTierFieldVisibilityAcrossAppJsonWebMemberMetricsAndExcelExport() throws Exception {
+        byte[] template = req("GET", APP + "/store/template", "co-founder", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        byte[] mallImport = buildSingleOrderWorkbook(template,
+                "1", "四层测试贵宾", today.plusMonths(6).toString(), "高价值备注",
+                "320.00", "8", "2",
+                "ORD-TIER-001", "四层收货人", "13755556666", "上海市浦东新区陆家嘴88号",
+                "TR-TIER-001", "顺丰速运", "SF990011", "私宴臻享礼盒 x1",
+                "500.00", "380.00", "已完成", today + " 10:00:00", "已支付");
+
+        mvc.perform(multipart("/api/crm/store/import-excel")
+                        .file(new MockMultipartFile("file", "tier.xlsx",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", mallImport))
+                        .header("Authorization", bearer("co-founder")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ordersCreated").value(1));
+
+        // Find imported customer & mall order ids via Founder search
+        JsonNode custPage = json.readTree(req("POST", APP + "/customers/query", "co-founder", Map.of("keyword", "ORD-TIER-001", "page", 1, "size", 10))
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8));
+        if (custPage.get("items").isEmpty()) {
+            custPage = json.readTree(req("POST", APP + "/customers/query", "co-founder", Map.of("keyword", "13755556666", "page", 1, "size", 10))
+                    .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8));
+        }
+        String customerId = custPage.get("items").get(0).get("id").asText();
+        JsonNode orderPage = json.readTree(req("POST", APP + "/mall-orders/query", "co-founder", Map.of("keyword", "ORD-TIER-001", "page", 1, "size", 10))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8));
+        String mallOrderId = orderPage.get("items").get(0).get("id").asText();
+
+        // Tier 1: FOUNDER -> sees lottery + rebate/amounts + payments + desensitized member-metrics overview
+        req("GET", APP + "/customers/" + customerId, "co-founder", null)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.memberships[0].activityCount").value(8))
+                .andExpect(jsonPath("$.memberships[0].missedPrizeCount").value(2))
+                .andExpect(jsonPath("$.memberships[0].savedAmount").value(320.0))
+                .andExpect(jsonPath("$.stats.receivedTotal").value(380.0));
+        req("GET", APP + "/mall-orders/" + mallOrderId, "co-founder", null)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.storeOrder.orderAmount").value(500.0))
+                .andExpect(jsonPath("$.storeOrder.paidAmount").value(380.0))
+                .andExpect(jsonPath("$.payments.length()").value(1));
+
+        String metricsJson = req("GET", "/api/crm/overview/member-metrics?page=1&size=20", "co-founder", null)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalActivityCount").value(org.hamcrest.Matchers.greaterThanOrEqualTo(8)))
+                .andExpect(jsonPath("$.totalSavedAmount").value(org.hamcrest.Matchers.greaterThanOrEqualTo(320.0)))
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertFalse(metricsJson.contains("四层测试贵宾"));
+        assertFalse(metricsJson.contains("13755556666"));
+        assertFalse(metricsJson.contains("陆家嘴"));
+
+        List<String> founderHeaders = exportMallSheetHeaders("co-founder");
+        assertTrue(founderHeaders.containsAll(List.of("返还/已省金额", "活动参与次数", "未中奖次数", "订单金额", "实付金额", "支付状态")));
+
+        // Tier 2: ADMIN (default) -> NO lottery metrics, YES rebate/amounts; cannot self-grant LOTTERY_METRICS_VIEW
+        req("GET", APP + "/customers/" + customerId, "co-admin", null)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.memberships[0].activityCount").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.memberships[0].missedPrizeCount").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.memberships[0].savedAmount").value(320.0));
+        List<String> adminDefaultHeaders = exportMallSheetHeaders("co-admin");
+        assertTrue(adminDefaultHeaders.containsAll(List.of("返还/已省金额", "订单金额", "实付金额")));
+        assertFalse(adminDefaultHeaders.contains("活动参与次数"));
+        assertFalse(adminDefaultHeaders.contains("未中奖次数"));
+
+        req("PUT", "/api/crm/permissions/co-admin", "co-admin",
+                Map.of("grants", List.of(Map.of("permission", "LOTTERY_METRICS_VIEW", "dataScope", "ALL"))))
+                .andExpect(status().is4xxClientError());
+        req("PUT", "/api/crm/permissions/co-sub-a", "co-admin",
+                Map.of("grants", List.of(Map.of("permission", "LOTTERY_METRICS_VIEW", "dataScope", "ALL"))))
+                .andExpect(status().isForbidden());
+
+        // Founder explicitly grants LOTTERY_METRICS_VIEW to ADMIN -> ADMIN now sees lottery fields & Excel headers
+        req("PUT", "/api/crm/permissions/co-admin", "co-founder",
+                Map.of("grants", List.of(Map.of("permission", "LOTTERY_METRICS_VIEW", "dataScope", "ALL"))))
+                .andExpect(status().isOk());
+        req("GET", APP + "/customers/" + customerId, "co-admin", null)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.memberships[0].activityCount").value(8));
+        assertTrue(exportMallSheetHeaders("co-admin").contains("活动参与次数"));
+
+        // Tier 3: REBATE_AMOUNT_VIEW staff -> YES savedAmount/orderAmount/paidAmount, NO lottery metrics
+        req("GET", APP + "/customers/" + customerId, "co-rebate", null)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.memberships[0].savedAmount").value(320.0))
+                .andExpect(jsonPath("$.memberships[0].activityCount").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.memberships[0].missedPrizeCount").value(org.hamcrest.Matchers.nullValue()));
+        req("GET", APP + "/mall-orders/" + mallOrderId, "co-rebate", null)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.storeOrder.orderAmount").value(500.0))
+                .andExpect(jsonPath("$.storeOrder.paidAmount").value(380.0))
+                .andExpect(jsonPath("$.payments.length()").value(1));
+        List<String> rebateHeaders = exportMallSheetHeaders("co-rebate");
+        assertTrue(rebateHeaders.containsAll(List.of("返还/已省金额", "订单金额", "实付金额")));
+        assertFalse(rebateHeaders.contains("活动参与次数"));
+
+        // Tier 4: Basic staff -> BOTH lottery AND rebate/orderAmount/paidAmount/payments omitted (null / empty)
+        req("GET", APP + "/customers/" + customerId, "co-basic", null)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.memberships[0].savedAmount").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.memberships[0].activityCount").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.memberships[0].missedPrizeCount").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.stats.receivedTotal").value(org.hamcrest.Matchers.nullValue()));
+        req("GET", APP + "/mall-orders/" + mallOrderId, "co-basic", null)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.storeOrder.orderAmount").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.storeOrder.paidAmount").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.storeOrder.paymentStatusRaw").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.payments.length()").value(0));
+        req("GET", "/api/crm/overview/member-metrics", "co-basic", null).andExpect(status().isForbidden());
+
+        List<String> basicHeaders = exportMallSheetHeaders("co-basic");
+        assertTrue(basicHeaders.containsAll(List.of("订单编号", "快递单号", "商品信息")));
+        assertFalse(basicHeaders.contains("返还/已省金额"));
+        assertFalse(basicHeaders.contains("活动参与次数"));
+        assertFalse(basicHeaders.contains("未中奖次数"));
+        assertFalse(basicHeaders.contains("订单金额"));
+        assertFalse(basicHeaders.contains("实付金额"));
+        assertFalse(basicHeaders.contains("支付状态"));
+    }
+
+    // ======================== Helpers ========================
+
+    private List<String> exportMallSheetHeaders(String actor) throws Exception {
+        byte[] bytes = req("GET", APP + "/export", actor, null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        try (var wb = new XSSFWorkbook(new ByteArrayInputStream(bytes))) {
+            Sheet sheet = wb.getSheet("线上商城订单");
+            assertNotNull(sheet);
+            Row header = sheet.getRow(0);
+            List<String> cols = new ArrayList<>();
+            for (int c = 0; c < header.getLastCellNum(); c++) {
+                cols.add(header.getCell(c).getStringCellValue());
+            }
+            return cols;
+        }
+    }
+
+    private byte[] buildSingleOrderWorkbook(byte[] template, String... cols) throws Exception {
+        try (var wb = new XSSFWorkbook(new ByteArrayInputStream(template)); var out = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.getSheetAt(0);
+            Row r = sheet.createRow(1);
+            for (int i = 0; i < cols.length; i++) r.createCell(i).setCellValue(cols[i]);
+            wb.write(out);
+            return out.toByteArray();
+        }
+    }
+
+    private long countUsersByPhone(String phone) {
+        return db.sql("SELECT COUNT(*) FROM users WHERE phone=?").param(phone).query(Long.class).single();
+    }
+
+    private long countStoredFiles() throws Exception {
+        if (!Files.exists(tempStorageDir)) return 0L;
+        try (var s = Files.walk(tempStorageDir)) {
+            return s.filter(Files::isRegularFile).count();
+        }
+    }
+
+    @Test
+    void partialRefundNeedsEvidenceAndSurvivesSameImport() throws Exception {
+        String day = "2026-02-17";
+        byte[] template = req("GET", APP + "/store/template", "co-founder", null).andReturn().getResponse().getContentAsByteArray();
+        for (int i = 0; i < 3; i++) {
+            byte[] book = buildSingleOrderWorkbook(template, "1", "退款测试", "", "", "0", "0", "0",
+                    "ORD-PARTIAL", "测试", "13755558888", "", "TR-PARTIAL", "", "", "商品",
+                    "1000.00", i == 2 ? "900.00" : "1000.00", "已完成", day + " 10:00:00", "部分退款");
+            mvc.perform(multipart("/api/crm/store/import-excel")
+                    .file(new MockMultipartFile("file", "refund.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", book))
+                    .header("Authorization", bearer("co-admin"))).andExpect(status().isOk());
+            String report = "/api/crm/revenue?from=" + day + "&to=" + day;
+            var result = req("GET", report, "co-admin", null).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.entries[0].status").value(i == 1 ? "PARTIAL" : "REVIEW"))
+                    .andExpect(jsonPath("$.totals[0].reviewCount").value(i == 1 ? 0 : 1))
+                    .andExpect(jsonPath("$.totals[0].refunded").value(i == 1 ? 200.0 : 0.0))
+                    .andExpect(jsonPath("$.totals[0].net").value(i == 1 ? 800.0 : 0.0));
+            String order = db.sql("SELECT business_id FROM crm_store_order_details WHERE order_no='ORD-PARTIAL'")
+                    .query(String.class).single();
+            String customer = db.sql("SELECT customer_id FROM crm_business WHERE id=?").param(order).query(String.class).single();
+            req("GET", APP + "/customers/" + customer, "co-founder", null).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.stats.receivedTotal").value(i == 1 ? 1000.0 : 0.0));
+            var detail = req("GET", APP + "/mall-orders/" + order, "co-founder", null).andExpect(status().isOk());
+            if (i == 1) {
+                detail.andExpect(jsonPath("$.payments[0].status").value("RECEIVED"))
+                        .andExpect(jsonPath("$.payments[0].amount").value(1000.0))
+                        .andExpect(jsonPath("$.payments[1].status").value("REFUNDED"))
+                        .andExpect(jsonPath("$.payments[1].amount").value(200.0));
+            } else {
+                detail.andExpect(jsonPath("$.payments[0].status").value("REVIEW"));
+            }
+            if (i == 0) {
+                String rid = json.readTree(result.andReturn().getResponse().getContentAsByteArray()).at("/entries/0/id").asText();
+                String path = "/api/crm/revenue/" + rid + "/confirm-refund";
+                req("POST", path, "co-admin", Map.of("amount", 1000, "reason", "超额")).andExpect(status().isBadRequest());
+                req("POST", path, "co-admin", Map.of("amount", 200, "reason", "凭证 R1")).andExpect(status().isNoContent());
+            }
+        }
+    }
+
+    @Test
+    void manualRefundLocksOriginalAcrossMonths() throws Exception {
+        String endpoint = "/api/crm/revenue";
+        var paid = Map.of("entryDate", "2026-01-31", "status", "RECEIVED", "amount", 100, "description", "场地费");
+        String receipt = id("POST", endpoint, "co-admin", paid);
+        req("PUT", endpoint + "/" + receipt, "co-admin", paid).andExpect(status().isBadRequest());
+        req("POST", endpoint, "co-admin", Map.of("entryDate", "2026-02-01", "amount", 10,
+                "refundReason", "无原单", "status", "REFUNDED")).andExpect(status().isBadRequest());
+        var start = new java.util.concurrent.CyclicBarrier(2);
+        java.util.concurrent.Callable<Integer> request = () -> {
+            start.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return req("POST", endpoint, "co-admin", Map.of("entryDate", "2026-02-01", "amount", 70,
+                    "originalRevenueId", receipt, "refundReason", "场地调整", "status", "REFUNDED"))
+                    .andReturn().getResponse().getStatus();
+        };
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var a = pool.submit(request);
+            var b = pool.submit(request);
+            assertEquals(List.of(200, 400), java.util.stream.Stream.of(a.get(), b.get()).sorted().toList());
+        }
+        req("GET", endpoint + "?from=2026-02-01&to=2026-02-01", "co-admin", null)
+                .andExpect(jsonPath("$.totals[0].net").value(-70.0))
+                .andExpect(jsonPath("$.entries[0].originalRevenueId").value(receipt));
+    }
+
+    @Test
+    void explicitGrantDeltaPreservesOtherPagesAndRevocationIsFinal() throws Exception {
+        createSeedUser("co-pages", "分页", "市场一部", User.Role.EMPLOYEE, "13910000086", "110101198801010086");
+        for (int i = 0; i < 102; i++) {
+            db.sql("INSERT INTO crm_customers(id,name,type) VALUES (?,'分页','PERSON')").param("page-" + i).update();
+            if (i < 101) db.sql("INSERT INTO crm_customer_grants(customer_id,user_id) VALUES (?,'co-pages')")
+                    .param("page-" + i).update();
+        }
+        db.sql("INSERT INTO crm_roles(user_id,role) VALUES ('co-pages','HR')").update();
+        db.sql("INSERT INTO crm_customer_owners(customer_id,user_id) VALUES ('page-0','co-pages')").update();
+        String url = "/api/crm/permissions/co-pages";
+        var grants = List.of(Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "ASSIGNED"));
+        req("PUT", url, "co-admin", Map.of("grants", grants)).andExpect(jsonPath("$.customerIds.length()").value(101));
+        req("PUT", url, "co-admin", Map.of("grants", grants, "customerIds", List.of("page-1")))
+                .andExpect(status().isBadRequest());
+        req("PUT", url, "co-admin", Map.of("grants", List.of(), "addCustomerIds", List.of("page-101"),
+                "removeCustomerIds", List.of("page-0"))).andExpect(status().isOk());
+        new com.pandora.server.crm.CrmSchemaMigrationRunner(db).migrateLegacyData();
+        req("GET", url, "co-admin", null).andExpect(jsonPath("$.customerIds.length()").value(101))
+                .andExpect(jsonPath("$.customerIds").value(org.hamcrest.Matchers.hasItem("page-101")))
+                .andExpect(jsonPath("$.customerIds").value(org.hamcrest.Matchers.not(org.hamcrest.Matchers.hasItem("page-0"))));
+        req("GET", "/api/crm/access", "co-pages", null).andExpect(jsonPath("$.permissions.length()").value(0));
+    }
+
+    @Test
+    void ordinaryHrCannotPromoteOrTransferAndDisabledReviewersFallBackSafely() throws Exception {
+        createSeedUser("co-exit", "离任主管", "审查组", User.Role.DEPT_MANAGER, "13910000087", "110101198801010087");
+        createSeedUser("co-next", "新任主管", "审查组", User.Role.DEPT_MANAGER, "13910000088", "110101198801010088");
+        createSeedUser("co-junior", "组员", "审查组", User.Role.EMPLOYEE, "13910000089", "110101198801010089");
+        createSeedUser("co-investor", "股东", "审查组", User.Role.SHAREHOLDER, "13910000090", "110101198801010090");
+        User member = users.findById("co-junior").orElseThrow();
+        member.setDirectReviewerId("co-exit");
+        users.saveAndFlush(member);
+        for (String role : List.of("DEPT_MANAGER", "SHAREHOLDER", "ADMIN", "FOUNDER")) {
+            req("PUT", "/api/hr/users/co-junior", "co-hr", Map.of("name", "组员", "phone", member.getPhone(),
+                    "gender", "女", "department", "审查组", "role", role, "enabled", true))
+                    .andExpect(status().isForbidden());
+        }
+        req("POST", "/api/hr/users/co-investor/offboard", "co-hr", Map.of()).andExpect(status().isForbidden());
+        req("POST", "/api/hr/users/co-junior/offboard", "co-hr", Map.of("successorUserId", "co-next"))
+                .andExpect(status().isForbidden());
+        assertTrue(users.findById("co-junior").orElseThrow().isEnabled());
+        req("POST", "/api/hr/users/co-exit/offboard", "co-admin", Map.of()).andExpect(status().isOk());
+        User repaired = users.findById("co-junior").orElseThrow();
+        assertNull(repaired.getDirectReviewerId());
+        assertEquals(List.of("co-next"), taskService.getDirectReviewers(repaired).stream().map(User::getId).toList());
+        repaired.setDirectReviewerId("co-exit");
+        assertEquals(List.of("co-next"), taskService.getDirectReviewers(repaired).stream().map(User::getId).toList());
+        createSeedUser("co-other", "另一主管", "审查组", User.Role.DEPT_MANAGER, "13910000091", "110101198801010091");
+        createSeedUser("co-alt", "另一候选", "审查组", User.Role.DEPT_MANAGER, "13910000092", "110101198801010092");
+        repaired.setDirectReviewerId("co-next");
+        users.saveAndFlush(repaired);
+        req("POST", "/api/hr/users/co-next/offboard", "co-admin", Map.of("successorUserId", "co-other"))
+                .andExpect(status().isOk());
+        assertEquals("co-other", users.findById("co-junior").orElseThrow().getDirectReviewerId());
+        req("POST", "/api/hr/users/co-junior/offboard", "co-hr", Map.of()).andExpect(status().isOk());
+        assertFalse(users.findById("co-junior").orElseThrow().isEnabled());
+    }
+
+    @Test
+    void androidListFiltersAcceptLegacyEmptyAndOmittedOptions() throws Exception {
+        String[] routes = {"customers", "service-items", "mall-orders"};
+        String[][] options = {{"customerType", "customerTier"}, {"businessKind", "businessStatus", "dateFrom", "dateTo"},
+                {"orderStatus", "paymentStatus", "dateFrom", "dateTo"}};
+        for (int i = 0; i < routes.length; i++) {
+            String path = APP + "/" + routes[i] + "/query";
+            var body = new java.util.LinkedHashMap<String, Object>();
+            body.put("page", 1);
+            body.put("size", 50);
+            body.put("keyword", "");
+            if (i == 0) {
+                body.put("expiringOnly", false);
+                body.put("department", "");
+            }
+            var expected = req("POST", path, "co-admin", body).andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsByteArray();
+            for (String empty : new String[]{"", null}) {
+                for (var key : options[i]) body.put(key, empty);
+                var actual = req("POST", path, "co-admin", body).andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsByteArray();
+                assertEquals(json.readTree(expected), json.readTree(actual));
+            }
+            for (var key : options[i]) body.put(key, "");
+            body.put(options[i][0], new String[]{"PERSON", "SALON", "COMPLETED"}[i]);
+            if (i > 0) body.put("dateFrom", "2026-01-01");
+            if (i == 2) body.put("paymentStatus", "RECEIVED");
+            req("POST", path, "co-admin", body).andExpect(status().isOk()).andExpect(jsonPath("$.page").value(1));
+        }
+    }
+
+    @Test
+    void androidListFiltersRejectInvalidOrTamperedQueries() throws Exception {
+        for (String path : List.of("/customers/query", "/service-items/query", "/mall-orders/query")) {
+            String field = path.contains("customers") ? "customerTier" : path.contains("service-items") ? "businessStatus" : "paymentStatus";
+            req("POST", APP + path, "co-admin", Map.of(field, "PRIVATE_BAD_INPUT")).andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_FILTER"))
+                    .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("PRIVATE_BAD_INPUT"))));
+            var tampered = signed("POST", APP + path, "co-admin", "{}".getBytes(StandardCharsets.UTF_8),
+                    MediaType.APPLICATION_JSON_VALUE, "");
+            mvc.perform(tampered.content("{\"page\":1}")).andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value("APP_AUTH"));
+        }
+        req("POST", APP + "/service-items/query", "co-admin", Map.of("dateFrom", "2026-02-30"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_FILTER"));
+        req("POST", APP + "/mall-orders/query", "co-admin", Map.of("dateFrom", "2026-12-02","dateTo","2026-12-01"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_FILTER"));
+        req("POST", APP + "/customers/query", "co-basic", Map.of("customerTier", "CONFIDENTIAL"))
+                .andExpect(status().isForbidden());
+        req("POST", APP + "/mall-orders/query", "co-basic", Map.of("paymentStatus", "RECEIVED"))
+                .andExpect(status().isForbidden());
+    }
+
+    private String bearer(String actor) {
+        return "Bearer " + tokens.get(actor);
+    }
+
+    private String id(String method, String path, String actor, Object body) throws Exception {
+        String res = req(method, path, actor, body).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        return json.readTree(res).get("id").asText();
+    }
+
+    private ResultActions req(String method, String path, String actor, Object body) throws Exception {
+        if (path.startsWith(APP) && !path.startsWith(APP + "/session/") && actor != null) {
+            boolean needsWriteKey = "POST".equals(method) && (
+                    path.equals(APP + "/customers") || path.equals(APP + "/service-items") || path.endsWith("/memberships"));
+            String key = needsWriteKey ? UUID.randomUUID().toString().replace("-", "") : "";
+            return mvc.perform(signed(method, path, actor, body == null ? null : json.writeValueAsBytes(body),
+                    MediaType.APPLICATION_JSON_VALUE, key));
+        }
+        MockHttpServletRequestBuilder r = org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .request(HttpMethod.valueOf(method), path);
+        if (actor != null) r.header("Authorization", bearer(actor));
+        if (body != null) r.contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(body));
+        return mvc.perform(r);
+    }
+
+    private void registerDevice(String actor) throws Exception {
+        var gen = KeyPairGenerator.getInstance("EC");
+        gen.initialize(new ECGenParameterSpec("secp256r1"));
+        var pair = gen.generateKeyPair();
+        String id = UUID.randomUUID().toString();
+        var type = Class.forName(CrmAppSessions.class.getName() + "$DeviceSession");
+        var ctor = type.getDeclaredConstructor(String.class, PublicKey.class, long.class, Map.class);
+        ctor.setAccessible(true);
+        var session = ctor.newInstance(digest(bearer(actor).getBytes(StandardCharsets.UTF_8)),
+                pair.getPublic(), System.currentTimeMillis() + 600_000, new HashMap<>());
+        @SuppressWarnings("unchecked")
+        Map<String, Object> map = (Map<String, Object>) ReflectionTestUtils.getField(sessions, "sessions");
+        map.put(id, session);
+        devices.put(actor, new Device(id, pair.getPrivate()));
+    }
+
+    private MockHttpServletRequestBuilder signed(String method, String path, String actor, byte[] body,
+                                                 String contentType, String writeKey) throws Exception {
+        Device d = devices.get(actor);
+        String nonce = System.currentTimeMillis() + "." + UUID.randomUUID().toString().replace("-", "");
+        String msg = String.join("\n", "PANDORA-CRM", d.id, nonce, method, path,
+                digest(body == null ? new byte[0] : body), writeKey);
+        var sig = Signature.getInstance("SHA256withECDSA");
+        sig.initSign(d.privateKey);
+        sig.update(msg.getBytes(StandardCharsets.UTF_8));
+        var r = org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .request(HttpMethod.valueOf(method), path)
+                .header("Authorization", bearer(actor))
+                .header("X-Pandora-App-Session", d.id)
+                .header("X-Pandora-App-Nonce", nonce)
+                .header("X-Pandora-App-Signature", Base64.getEncoder().encodeToString(sig.sign()));
+        if (!writeKey.isEmpty()) r.header("X-Pandora-Write-Key", writeKey);
+        if (body != null) r.contentType(contentType).content(body);
+        return r;
+    }
+
+    private static String digest(byte[] bytes) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    }
+}

@@ -85,7 +85,7 @@ public class WriteReceiptService {
                 .param(Timestamp.from(Instant.now(clock).minus(RETENTION))).update();
     }
 
-    static String hash(String value) {
+    public static String hash(String value) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                     .digest(value.getBytes(StandardCharsets.UTF_8)));

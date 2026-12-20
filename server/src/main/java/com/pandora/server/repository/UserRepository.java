@@ -15,6 +15,7 @@ public interface UserRepository extends JpaRepository<User, String> {
     @Query("SELECT u FROM User u WHERE u.id = :id")
     Optional<User> findForUpdate(@Param("id") String id);
 
+    List<User> findByDirectReviewerId(String id);
     boolean existsByRole(User.Role role);
     boolean existsByPhone(String phone);
     boolean existsByPhoneAndIdNot(String phone, String id);

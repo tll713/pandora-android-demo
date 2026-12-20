@@ -1,14 +1,21 @@
+CREATE TABLE IF NOT EXISTS crm_migration_state (
+  migration_key VARCHAR(64) PRIMARY KEY,
+  pending BOOLEAN NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS crm_customers (
   id VARCHAR(36) PRIMARY KEY,
   name VARCHAR(100) NOT NULL,
   type VARCHAR(20) NOT NULL,
   tier VARCHAR(20) NOT NULL DEFAULT 'NORMAL',
+  department VARCHAR(60) NOT NULL DEFAULT '',
   phone VARCHAR(40),
   phone_normalized VARCHAR(40),
   company VARCHAR(150),
   notes VARCHAR(1000),
   INDEX idx_crm_customers_phone_norm (phone_normalized),
-  INDEX idx_crm_customers_name (name)
+  INDEX idx_crm_customers_name (name),
+  INDEX idx_crm_customers_dept (department)
 );
 
 CREATE TABLE IF NOT EXISTS crm_customer_owners (
@@ -19,10 +26,35 @@ CREATE TABLE IF NOT EXISTS crm_customer_owners (
   INDEX (user_id)
 );
 
+CREATE TABLE IF NOT EXISTS crm_customer_grants (
+  customer_id VARCHAR(36) NOT NULL,
+  user_id VARCHAR(30) NOT NULL,
+  granted_by VARCHAR(30),
+  grant_source VARCHAR(20) NOT NULL DEFAULT 'GLOBAL',
+  granted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (customer_id, user_id),
+  INDEX idx_crm_cg_user (user_id),
+  INDEX idx_crm_cg_granter (granted_by),
+  FOREIGN KEY (customer_id) REFERENCES crm_customers(id),
+  FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
 CREATE TABLE IF NOT EXISTS crm_roles (
   user_id VARCHAR(30) NOT NULL,
   role VARCHAR(20) NOT NULL,
   PRIMARY KEY (user_id, role),
+  FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE TABLE IF NOT EXISTS crm_permission_grants (
+  user_id VARCHAR(30) NOT NULL,
+  permission VARCHAR(40) NOT NULL,
+  data_scope VARCHAR(20) NOT NULL DEFAULT 'ASSIGNED',
+  granted_by VARCHAR(30),
+  grant_source VARCHAR(20) NOT NULL DEFAULT 'GLOBAL',
+  granted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, permission),
+  INDEX idx_crm_perm_granter (granted_by),
   FOREIGN KEY (user_id) REFERENCES users(id)
 );
 
@@ -66,19 +98,22 @@ CREATE TABLE IF NOT EXISTS crm_usage (
 
 CREATE TABLE IF NOT EXISTS crm_business (
   id VARCHAR(36) PRIMARY KEY,
-  customer_id VARCHAR(36) NOT NULL,
+  customer_id VARCHAR(36) NULL,
   kind VARCHAR(20) NOT NULL,
   title VARCHAR(150) NOT NULL,
   business_date DATE NOT NULL,
   status VARCHAR(20) NOT NULL,
   owner_id VARCHAR(30),
+  department VARCHAR(60) NOT NULL DEFAULT '',
+  recorded_by VARCHAR(30),
   notes VARCHAR(1000) NOT NULL,
   FOREIGN KEY (customer_id) REFERENCES crm_customers(id),
   FOREIGN KEY (owner_id) REFERENCES users(id),
   INDEX (business_date),
   INDEX idx_crm_business_cust_date (customer_id, business_date),
   INDEX idx_crm_business_kind_status_date (kind, status, business_date),
-  INDEX idx_crm_business_owner_date (owner_id, business_date)
+  INDEX idx_crm_business_owner_date (owner_id, business_date),
+  INDEX idx_crm_business_dept_date (department, business_date)
 );
 
 CREATE TABLE IF NOT EXISTS crm_participants (
@@ -92,15 +127,23 @@ CREATE TABLE IF NOT EXISTS crm_participants (
 
 CREATE TABLE IF NOT EXISTS crm_revenue (
   id VARCHAR(36) PRIMARY KEY,
-  business_id VARCHAR(36) NOT NULL,
+  business_id VARCHAR(36) NULL,
+  source_type VARCHAR(20) NOT NULL DEFAULT 'SERVICE_ITEM',
+  customer_id VARCHAR(36) NULL,
+  description VARCHAR(200) NULL,
   entry_date DATE NOT NULL,
   amount DECIMAL(14,2) NOT NULL,
   status VARCHAR(20) NOT NULL,
   reference_no VARCHAR(100) NOT NULL,
+  original_revenue_id VARCHAR(36),
+  confirmed_refund DECIMAL(14,2),
+  refund_reason VARCHAR(200),
+  INDEX idx_crm_original_revenue (original_revenue_id),
   FOREIGN KEY (business_id) REFERENCES crm_business(id),
   INDEX (entry_date),
   INDEX idx_crm_revenue_biz_status (business_id, status),
-  INDEX idx_crm_revenue_entry_status (entry_date, status)
+  INDEX idx_crm_revenue_entry_status (entry_date, status),
+  INDEX idx_crm_revenue_source_date (source_type, entry_date)
 );
 
 CREATE TABLE IF NOT EXISTS crm_staff (
@@ -114,12 +157,17 @@ CREATE TABLE IF NOT EXISTS crm_staff (
 CREATE TABLE IF NOT EXISTS crm_contracts (
   id VARCHAR(36) PRIMARY KEY,
   user_id VARCHAR(30) NOT NULL,
+  contract_type VARCHAR(20) NOT NULL DEFAULT 'LABOR',
   title VARCHAR(150) NOT NULL,
   starts_on DATE NOT NULL,
-  ends_on DATE NOT NULL,
+  ends_on DATE NULL,
+  indefinite BOOLEAN NOT NULL DEFAULT FALSE,
   active BOOLEAN NOT NULL,
   file_name VARCHAR(200),
   file_data LONGBLOB,
+  storage_key VARCHAR(255),
+  file_size BIGINT,
+  file_sha256 VARCHAR(64),
   renewed_from_id VARCHAR(36),
   FOREIGN KEY (user_id) REFERENCES users(id),
   INDEX (active, ends_on)
@@ -129,7 +177,10 @@ CREATE TABLE IF NOT EXISTS crm_contract_attachments (
   id VARCHAR(36) PRIMARY KEY,
   contract_id VARCHAR(36) NOT NULL,
   file_name VARCHAR(200) NOT NULL,
-  file_data LONGBLOB NOT NULL,
+  file_data LONGBLOB,
+  storage_key VARCHAR(255),
+  file_size BIGINT,
+  file_sha256 VARCHAR(64),
   uploaded_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (contract_id) REFERENCES crm_contracts(id) ON DELETE CASCADE
 );

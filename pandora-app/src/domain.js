@@ -1,5 +1,5 @@
 export const USERS = [
-  { id: 'manager', name: '沈知夏', role: '部门负责人', department: '产品设计部', avatar: '夏', color: 'green' },
+  { id: 'manager', name: '沈知夏', role: '部门主管', department: '产品设计部', avatar: '夏', color: 'green' },
   { id: 'lin', name: '林予安', role: '员工', department: '产品设计部', avatar: '安', color: 'blue' },
   { id: 'zhou', name: '周一鸣', role: '团队长', department: '产品设计部', avatar: '鸣', color: 'orange' },
   { id: 'chen', name: '陈嘉宁', role: '员工', department: '市场运营部', avatar: '宁', color: 'purple' },
@@ -44,7 +44,7 @@ export function composeLogSections(values) {
   return `【今日完成】\n${(values.content || '').trim()}\n\n【下一步计划】\n${(values.plan || '').trim()}\n\n【问题与协助】\n${(values.issues || '').trim()}`;
 }
 export const userById = id => USERS.find(u => u.id === id);
-export const isManager = u => Boolean(u && u.role !== '员工' && u.role !== 'EMPLOYEE');
+export const isManager = u => Boolean(u && ['管理员','创始人','部门主管','部门负责人','团队长','ADMIN','FOUNDER','DEPT_MANAGER','TEAM_LEAD'].includes(u.role));
 export const isGlobal = u => ['管理员', '创始人', 'ADMIN', 'FOUNDER'].includes(u?.role);
 export function dateKey(date = new Date()) {
   const d = new Date(date);
@@ -61,7 +61,7 @@ export function dayOffset(offset, from = new Date()) {
 export function isValidDate(v) {
   return /^\d{4}-\d{2}-\d{2}$/.test(v || '') && Number.isFinite(new Date(`${v}T12:00:00`).getTime()) && dateKey(`${v}T12:00:00`) === v;
 }
-export const isDeptManager = u => ['部门负责人', 'DEPT_MANAGER'].includes(u?.role);
+export const isDeptManager = u => ['部门主管', '部门负责人', 'DEPT_MANAGER'].includes(u?.role);
 export const isTeamLead = u => ['团队长', 'TEAM_LEAD'].includes(u?.role);
 const isEmployee = u => ['员工', 'EMPLOYEE'].includes(u?.role);
 // 日志可见范围：创始人/管理员看全部；部门负责人看本部门；团队长只看本部门员工；员工只看自己
@@ -125,6 +125,18 @@ export function calendarMonthLayout(tasks, days, month, limit = 3) {
   }
   return Array.from({length:Math.ceil(days.length / 7)}, (_,week) =>
     calendarVisibleWeekLayout(days.slice(week * 7, week * 7 + 7), tasksByDay, month, limit));
+}
+export function calendarMonthLayoutFromSummary(summaryDays = {}, days, month, limit = 3) {
+  return Array.from({length:Math.ceil(days.length / 7)}, (_,week) => {
+    const slice = days.slice(week * 7, week * 7 + 7);
+    const tasksByDay = new Map(slice.map(day => [day, day.slice(0, 7) === month ? (summaryDays[day]?.items || []) : []]));
+    const layout = calendarVisibleWeekLayout(slice, tasksByDay, month, limit);
+    layout.dates = layout.dates.map(entry => {
+      const count = entry.day.slice(0, 7) === month ? (summaryDays[entry.day]?.count ?? entry.visible.length) : 0;
+      return { ...entry, overflow: Math.max(0, count - entry.visible.length) };
+    });
+    return layout;
+  });
 }
 export function canReviewRequest(u, r) {
   return Boolean(u && u.enabled !== false && r && r.proposer !== u.id && r.status === 'pending' && (r.reviewers?.length ? r.reviewers.includes(u.id) : isGlobal(u)) && !(r.reviews || []).some(v => v.reviewer === u.id));

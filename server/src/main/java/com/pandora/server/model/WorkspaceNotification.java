@@ -13,6 +13,7 @@ public class WorkspaceNotification {
     @Column(nullable = false, length = 120) private String title;
     @Column(nullable = false, length = 160) private String summary;
     @Column(name = "created_at", nullable = false) private LocalDateTime createdAt;
+    @Column(name = "read_at") private LocalDateTime readAt;
 
     public String getId() { return id; }
     public void setId(String value) { id = value; }
@@ -28,4 +29,6 @@ public class WorkspaceNotification {
     public void setSummary(String value) { summary = value; }
     public LocalDateTime getCreatedAt() { return createdAt; }
     public void setCreatedAt(LocalDateTime value) { createdAt = value; }
+    public LocalDateTime getReadAt() { return readAt; }
+    public void setReadAt(LocalDateTime value) { readAt = value; }
 }

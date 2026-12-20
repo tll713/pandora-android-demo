@@ -50,7 +50,7 @@ public final class CrmAppRequestFilter extends OncePerRequestFilter {
         if (proof == null || !sessions.freshNonce(nonce) || sign == null || sign.length() > 150 ||
                 (writeKey != null && !writeKey.matches("[a-f0-9]{32}")) || request.getQueryString() != null ||
                 !request.getContextPath().isEmpty()) {
-            fail(response, 403, "App 授权已失效，请重新打开客户与业务");
+            fail(response, 403, "App 授权已失效，请重新打开客户管理");
             return;
         }
         int limit = "/api/app/crm/store/import".equals(path(request)) ? MAX_BODY : 64 * 1024;
@@ -66,7 +66,7 @@ public final class CrmAppRequestFilter extends OncePerRequestFilter {
         String message = String.join("\n", "PANDORA-CRM", session, nonce, request.getMethod(),
                 request.getRequestURI(), digest(body), writeKey == null ? "" : writeKey);
         if (!CrmAppSessions.verify(proof.publicKey(), message, sign) || !sessions.consume(session, proof, nonce)) {
-            fail(response, 403, "App 请求验证失败，请重新打开客户与业务");
+            fail(response, 403, "App 请求验证失败，请重新打开客户管理");
             return;
         }
         chain.doFilter(new BufferedRequest(request, body), response);

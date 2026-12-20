@@ -213,11 +213,14 @@ class SecurityAndConcurrencyTest {
             try (var pool = Executors.newSingleThreadExecutor()) {
                 pool.submit(() -> accounts.updateAvatar(employee, image)).get(10, TimeUnit.SECONDS);
             } catch (Exception e) { throw new RuntimeException(e); }
-            assertNull(cached.getAvatarData(), "simulate an old OSIV entity");
+            assertNull(cached.getAvatarStorageKey(), "simulate an old OSIV entity");
             accounts.updateUser(admin, employee.getId(), employee.getName(), employee.getPhone(), null, null,
                     employee.getDepartment(), "EMPLOYEE", true);
         });
-        assertEquals(image, users.findById(employee.getId()).orElseThrow().getAvatarData());
+        User updated = users.findById(employee.getId()).orElseThrow();
+        assertNotNull(updated.getAvatarStorageKey());
+        assertNotNull(updated.getAvatarSha256());
+        assertNull(updated.getAvatarData());
     }
 
     @Test

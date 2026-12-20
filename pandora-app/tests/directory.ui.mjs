@@ -23,7 +23,7 @@ tasks.push({...tasks[0],id:'private-task',title:'市场内部任务',owners:['ch
 tasks[2].priority='high'; tasks[4].owners=['manager','lin']; tasks[5].status='done';
 const db = {allowedReviewers:[{id:"reviewer",name:"审核人",department:"管理中心",role:"FOUNDER",roleName:"创始人"}],members,tasks,tags:[{id:'design',name:'产品交付',color:'#5c7fa3'}],requests:[],pins:{},announcements:[],highlights:[],allowedAssignees:members,
   todos:[{id:'todo1',date:'2026-11-13',title:'完成需求复核',done:true,color:'#567c73'},{id:'todo2',date:'2026-11-13',title:'准备客户会议',done:false,color:'#5c7fa3'},{id:'yesterday',date:'2026-11-12',title:'昨天的事项',done:true,color:'#b38b4d'}],
-  logs:[{id:'my-log',author:'admin',date:'2026-11-13',title:'工作日志',content:'【今日完成】\n已有的工作成果\n\n【下一步计划】\n保留原计划\n\n【问题与协助】\n等待协作',versions:[]},
+  logs:[{id:'my-log',author:'admin',date:'2026-11-13',title:'客户交付 & "复盘"',tagId:'design',taskId:'own-task',content:'【今日完成】\n已有的工作成果\n\n【下一步计划】\n保留原计划\n\n【问题与协助】\n等待协作',versions:[]},
     {id:'lin-log',author:'lin',date:'2026-11-13',title:'交付日报',content:'核对交付进展',versions:[]},
     {id:'private-log',author:'chen',date:'2026-11-13',title:'市场内部日报',content:'市场内部记录',versions:[]}]};
 db.todos.push(...Array.from({length:6},(_,index) => ({id:`legacy-${index}`,date:'2026-11-13',title:`原有事项 ${index+1}`,done:false,color:'#567c73'})));
@@ -36,6 +36,15 @@ await page.route('**/api/**',async route => {
   if (url.pathname === '/api/directory') return failDirectory ? respond({error:'联系人暂不可用'},500) : respond(directoryContacts ?? members.filter(u => u.enabled !== false));
   if (url.pathname === '/api/tags') return respond(db.tags);
   if (url.pathname === '/api/logs/history') return failHistory ? respond({error:'历史日志暂不可用'},500) : respond([{id:'old-log',author:'lin',date:'2026-09-03',title:'九月工作记录',content:'历史交付记录',versions:[]}]);
+  if (url.pathname === '/api/logs' && request.method() === 'POST') {
+    const {logId, values} = request.postDataJSON();
+    const log = db.logs.find(l => l.id === logId);
+    assert.equal(log.author,current.id);
+    const {title, content, tagId, taskId} = log;
+    log.versions.push({title, content, tagId, taskId, at:'2026-11-13T12:00'});
+    Object.assign(log, values);
+    return respond(log);
+  }
   if (url.pathname.endsWith('/comments')) {
     const logId = url.pathname.split('/')[3];
     if (request.method() === 'POST') {
@@ -99,19 +108,50 @@ try {
   await mkdir('output/playwright',{recursive:true}); await shot('todo-colors');
   checks.push('首页移除00/06；新增、修改颜色持久保存，完成事项及月视图保留配色');
   await go('mine'); await page.locator('.journal-day').first().click();
-  assert.match(await page.locator('.log-todo-reference').innerText(),/完成需求复核[\s\S]*准备客户会议/);
-  assert.doesNotMatch(await page.locator('.log-todo-reference').innerText(),/昨天的事项/);
+  const logForm = page.locator('[data-form=log]');
+  const editTitle = db.logs[0].title;
+  assert.equal(await logForm.locator('.form-tip').count(),0);
+  assert.equal(await logForm.locator('input[type=hidden][name=title]').inputValue(),editTitle);
+  assert.equal(await logForm.locator('input[type=hidden][name=tagId]').inputValue(),'design');
+  assert.equal(await logForm.locator('select[name=taskId]').inputValue(),'own-task');
+  assert.equal(await page.locator('.log-todo-reference').count(), 0);
   assert.equal(await page.locator('[name=content]').inputValue(),'已有的工作成果');
   await page.locator('[data-action=log-insert-todos]').click();
   const draft = await page.locator('[name=content]').inputValue();
-  assert.match(draft,/已有的工作成果[\s\S]*完成需求复核/);
+  assert.match(draft,/已有的工作成果[\s\S]*• 完成需求复核：[\s\S]*• 准备客户会议：/);
+  assert.doesNotMatch(draft,/昨天的事项/);
+  const updatedDraft = draft.replace('• 完成需求复核：', '• 完成需求复核：已确认');
+  await page.locator('[name=content]').fill(updatedDraft);
   await page.locator('[data-action=log-insert-todos]').click();
-  assert.equal(await page.locator('[name=content]').inputValue(),draft);
-  assert.equal(await page.locator('[name=plan]').inputValue(),'保留原计划'); await close();
+  assert.equal(await page.locator('[name=content]').inputValue(),updatedDraft);
+  assert.equal(await page.locator('[name=plan]').inputValue(),'保留原计划');
+  const saved = page.waitForRequest(req => req.method() === 'POST' && new URL(req.url()).pathname === '/api/logs');
+  await logForm.getByRole('button',{name:'保存日志'}).click();
+  const {logId, values} = (await saved).postDataJSON();
+  assert.equal(logId,'my-log');
+  assert.equal(values.title,editTitle);
+  assert.equal(values.tagId,'design');
+  assert.equal(values.taskId,'own-task');
+  assert.ok(values.content.includes(updatedDraft));
+  await page.locator('#modal').waitFor({state:'hidden'});
+  await go('logs');
+  await page.locator('[data-action=log][data-id=my-log]').click();
+  assert.equal(await page.locator('#modal-title').innerText(),editTitle);
+  await page.locator('#modal .log-linked-task [data-action=task][data-id=own-task]').click();
+  await page.locator('#modal [data-action=log][data-id=my-log]').click();
+  await close();
+  await go('mine');
   await page.locator('.journal-day').nth(1).click();
-  assert.match(await page.locator('.log-todo-reference').innerText(),/昨天的事项/);
+  assert.equal(await page.locator('.log-todo-reference').count(), 0);
+  assert.equal(await page.locator('[data-action=log-insert-todos]').count(), 0);
+  assert.equal(await page.locator('[name=content]').inputValue(),'• 昨天的事项：');
+  assert.equal(await logForm.locator('.form-tip, [name=title], [name=tagId]').count(),0);
+  assert.deepEqual(await logForm.locator('details summary').allTextContents(),['关联任务（可选）']);
+  assert.deepEqual(await logForm.locator('details :is(input,select,textarea)').evaluateAll(fields => fields.map(field => field.name)),['taskId']);
+  await close();
+  await page.locator('.journal-day').nth(2).click();
   assert.equal(await page.locator('[name=content]').inputValue(),''); await close();
-  checks.push('日志按所选日期自动列事项；带入不覆盖正文、计划或协助，重复点击不重复插入');
+  checks.push('新建日志自动带入当天事项且只显示关联任务；编辑日志保留标题、标签和任务，事项补入不重复，日志与任务可互相跳转');
   await company('list');
   assert.deepEqual(await page.locator('.task-table tbody tr').evaluateAll(rows => rows.map(row => row.dataset.id)),['own-task']);
   assert.equal(await page.locator('[name=scope]').count(),0);

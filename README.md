@@ -66,7 +66,7 @@
 | 行政人事 | 维护岗位职责、归档合同 PDF，查看员工参与的业务类型、日期和交付状态 |
 
 - Android App 从「公司 → 客户与业务」进入客户档案和业务记录。Web 客户摘要只有系统编号和类型，业务摘要包含业务编号、客户编号、类型、日期和交付状态。
-- 「营收台账」按记账日期统计已收款、已退款、待收款和净额。手工退款录为独立正金额流水。导入的订单按下单日反映当前支付状态，已全额退款的订单对净额贡献为零。
+- 「营收台账」按记账日期统计已收款、已退款、待收款和净额。仅手工待收款可修改和删除。手工退款在原收款上填写退款日期、金额及原因，逐笔累计不得超出原实收。历史无原单的退款需先人工核对。商城按下单日统计，全额退款净额为零。部分退款缺少退款金额时列为待核对，暂不计入收退款金额。财务根据凭证核对累计退款后，台账、导出和手机端显示已确认金额。相同状态与实付金额的重导保留核对，变化后按新状态处理。
 - 「员工档案」支持每份合同上传一份不超过 8 MB 的 PDF，列出 30 天内到期的有效合同。服务每天北京时间 09:00 向管理员、创始人和行政人事发站内提醒，同一合同到期日仅发送一次。业务参与记录可用于日后考核参考。
 - App 的「客户与业务 → 导入 Excel」提供中文 `.xlsx` 模板。会员和订单每表最多 500 条、文件最多 2 MiB。导入使用商城来源和文本外部编号匹配记录，需要关联已有客户时填写系统客户编号。同一份文件可重复导入，更新结果按表显示。
 - CRM 正式部署需使用 HTTPS，并通过 `PANDORA_CRM_ANDROID_SIGNERS` 配置发布 APK 签名证书的 SHA-256 指纹。演示包随本仓库的 `start.cmd` 启动演示后端后可用它的签名指纹进行验证。支持范围需用目标 Android 手机确认。
@@ -83,6 +83,18 @@
 | `zhou` | 周一鸣 | 团队长 | 产品设计部 |
 | `lin` | 林予安 | 员工 | 产品设计部 |
 | `chen` | 陈嘉宁 | 员工 | 市场运营部 |
+
+新演示库首次启用 `demo` 配置启动时，会为全部 16 个预置演示账号写入员工档案（岗位、职责与示例入职日期），与演示权限和合同初始化分离；已有档案或手动修改不会在日常重启时被覆盖，`PANDORA_DEMO_DATA_ENABLED=false` 或正式环境不会写入。上述入职日期均为演示用示例日期，不代表真实入职时间或工龄依据。
+
+如需为本机旧版演示库显式补录缺失的员工档案字段，可先停止后端进程，再使用打包后的服务端 JAR 执行只读预览、事务补录（自动生成脱敏备份）或按备份撤回：
+
+```powershell
+java -jar server/target/server-0.0.1-SNAPSHOT.jar --demo-staff-backfill --mode=preview --expected-db=pandora
+java -jar server/target/server-0.0.1-SNAPSHOT.jar --demo-staff-backfill --mode=apply --expected-db=pandora --backup=tmp/demo-staff-backfill-backup.json
+java -jar server/target/server-0.0.1-SNAPSHOT.jar --demo-staff-backfill --mode=rollback --expected-db=pandora --backup=tmp/demo-staff-backfill-backup.json
+```
+
+补录入口仅允许本机 MySQL 且必须启用演示数据配置，先核对 16 个预置账号身份，仅填充空白岗位/职责与空入职日期；撤回仅还原仍与补录结果一致的字段或删除未再编辑的新增档案，保留任何后续人工修改。
 
 ## 本地运行
 
@@ -180,7 +192,9 @@ npm.cmd run build:android -- --api-base http://10.0.2.2:8080/api --allow-http
 ## 正式部署与升级
 
 - 正式环境不启用 `demo` profile。注入独立的 `PANDORA_DB_URL`、`PANDORA_DB_USERNAME`、`PANDORA_DB_PASSWORD` 和 `PANDORA_JWT_SECRET`；默认不创建演示账号、不生成演示业务数据。曾提交过的数据库密码和 JWT 密钥应轮换，删掉源码中的值不能消除历史泄露。
-- 首次空库部署可设置 `PANDORA_BOOTSTRAP_ENABLED=true`、`PANDORA_BOOTSTRAP_ADMIN_PHONE`、`PANDORA_BOOTSTRAP_ADMIN_PASSWORD`（12～64 位且不超过 72 字节）。仅空库创建管理员，已有数据库不会被覆盖；完成后移除这些初始化变量。管理员再从 Web 端创建公司成员，公开注册接口始终拒绝建号。
+- 首次空库部署可设置 `PANDORA_BOOTSTRAP_ENABLED=true`、`PANDORA_BOOTSTRAP_ADMIN_PHONE`、`PANDORA_BOOTSTRAP_ADMIN_PASSWORD`（12～64 位且不超过 72 字节）。如需同时初始化创始人，请一次性配齐 `PANDORA_BOOTSTRAP_FOUNDER_PHONE` 和 `PANDORA_BOOTSTRAP_FOUNDER_PASSWORD`，使用不同手机号和独立密码，密码长度要求相同。只填一项或号码重复时两人都不会创建。已有账号的数据库不会追加或重置账号。首次启动完成后移除全部初始化变量。管理员再从 Web 端创建公司成员，公开注册接口始终拒绝建号。
+- 升级前停止写入并备份数据库与附件。旧岗位及客户负责人仅在首次升级到动态授权时迁入，已有动态授权表的库以当前名单为准。升级后请复核历史授权、待核对订单和遗留退款。Web 与 App 应配套更新。
+- 本地打包后可运行 `node scripts/check-mysql-operations.mjs`。脚本使用本机 MySQL 3306 和项目数据库凭据，要求能创建与删除隔离测试库。它用同一个 JAR 验证空库、模拟旧库和两次重启，自动清理本次创建的临时库。
 - 默认监听 `127.0.0.1:8080` 并要求 HTTPS。在同机反向代理配置有效 TLS 证书，将业务路径转发到该端口，覆盖客户端传入的 `Forwarded`/`X-Forwarded-*` 并写入可信协议、主机信息。不要将接受转发头的后端端口直接暴露公网。HTTPS 代理和证书需在实际环境配置。
 - 用户只能补充姓名、性别、身份证格式资料；部门、手机号、角色和启用状态由管理员维护。填写资料不代表身份已经核验。旧的“待分配”账号无法登录；过去已自行填过部门的注册账号无法仅凭现有字段可靠识别，需要管理员核对成员名单并停用非公司账号。
 - 后端 JAR 包含 Web 管理端资源，可独立运行；数据库仍需单独备份及配置。并发审核和任务写入使用数据库行锁，部署时请保留事务支持。

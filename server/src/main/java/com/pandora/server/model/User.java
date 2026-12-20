@@ -24,6 +24,12 @@ public class User {
     @Lob
     @Column(name = "avatar_data")
     private String avatarData;
+    @Column(name = "avatar_storage_key", length = 255)
+    private String avatarStorageKey;
+    @Column(name = "avatar_mime", length = 64)
+    private String avatarMime;
+    @Column(name = "avatar_sha256", length = 64)
+    private String avatarSha256;
     private String color;
     @Column(name = "password_hash", nullable = false)
     private String passwordHash;
@@ -50,7 +56,7 @@ public class User {
     public void setAuthVersion(long authVersion) { this.authVersion = authVersion; }
 
     public enum Role {
-        ADMIN, FOUNDER, SHAREHOLDER, DEPT_MANAGER, TEAM_LEAD, EMPLOYEE
+        ADMIN, FOUNDER, SHAREHOLDER, PARTNER, OPERATIONS_PARTNER, RESOURCE_PARTNER, DEPT_MANAGER, TEAM_LEAD, EMPLOYEE
     }
 
     public boolean isManager() {
@@ -63,6 +69,18 @@ public class User {
 
     public boolean isShareholder() {
         return role == Role.SHAREHOLDER;
+    }
+
+    public boolean isPartner() {
+        return role == Role.PARTNER || role == Role.OPERATIONS_PARTNER || role == Role.RESOURCE_PARTNER;
+    }
+
+    public boolean isOperationsPartner() {
+        return role == Role.OPERATIONS_PARTNER;
+    }
+
+    public boolean isResourcePartner() {
+        return role == Role.RESOURCE_PARTNER;
     }
 
     /** 资料是否完善（手机号、姓名、性别、身份证号、部门均已填写） */
@@ -93,6 +111,12 @@ public class User {
     public void setAvatar(String avatar) { this.avatar = avatar; }
     public String getAvatarData() { return avatarData; }
     public void setAvatarData(String avatarData) { this.avatarData = avatarData; }
+    public String getAvatarStorageKey() { return avatarStorageKey; }
+    public void setAvatarStorageKey(String avatarStorageKey) { this.avatarStorageKey = avatarStorageKey; }
+    public String getAvatarMime() { return avatarMime; }
+    public void setAvatarMime(String avatarMime) { this.avatarMime = avatarMime; }
+    public String getAvatarSha256() { return avatarSha256; }
+    public void setAvatarSha256(String avatarSha256) { this.avatarSha256 = avatarSha256; }
     public String getColor() { return color; }
     public void setColor(String color) { this.color = color; }
     public String getPasswordHash() { return passwordHash; }
