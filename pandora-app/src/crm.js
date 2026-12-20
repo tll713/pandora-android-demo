@@ -1,6 +1,6 @@
 /**
  * 潘多拉 App 端「客户管理」模块：
- * - 四大动态权限标签：客户档案、事项登记、商城订单（含 Excel/CSV 导入）、权限交接（A->B 与快捷调权）；
+ * - 客户档案、事项登记、商城订单，授权管理与离职交接分开。
  * - 去“业务”化：客户档案取消固定单一负责人、维护负责部门与动态授权人员；服务事项采用 SX- 编号与 6 类分类并允许不挂客户；
  * - 严格按后端返回的可空字段裁剪敏感数据（抽奖次数与返还/订单金额为 null 时完全不渲染）；
  * - 保持单页全屏交互、window.pandoraBack() 栈式返回、Write-Key 重试幂等及 APP_AUTH 就地重连。
@@ -151,7 +151,7 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
   const canServiceItems = () => hasPerm('SERVICE_ITEM_MANAGE');
   const canMallOrders = () => hasPerm('MALL_ORDER_VIEW') || hasPerm('MALL_IMPORT');
   const canMallImport = () => hasPerm('MALL_IMPORT');
-  const canHandover = () => Boolean(accessInfo && (accessInfo.canManagePermissions || accessInfo.canDelegateDepartment || accessInfo.canHandover || accessInfo.managementWrite));
+  const canGrant = () => Boolean(accessInfo && (accessInfo.canManagePermissions || accessInfo.canDelegateDepartment || accessInfo.managementWrite));
   const canConfidential = () => Boolean(accessInfo && (accessInfo.managementWrite || hasPerm('CONFIDENTIAL_CUSTOMER_VIEW')));
 
   const availableTabs = () => {
@@ -159,12 +159,11 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
     if (canCustomers()) tabs.push(['customers', '客户档案', 'customers']);
     if (canServiceItems()) tabs.push(['serviceItems', '事项登记', 'service-items']);
     if (canMallOrders()) tabs.push(['mallOrders', '商城订单', 'mall-orders']);
-    if (canHandover()) tabs.push(['handover', '权限交接', 'handover']);
     return tabs;
   };
 
   function allowed() {
-    return availableTabs().length > 0;
+    return availableTabs().length > 0 || canGrant();
   }
 
   async function updateAccess() {
@@ -301,7 +300,9 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
   }
 
   function markup() {
-    return `${topTabs()}${rendered.body || '<p class="crm-empty" role="status">正在加载客户管理…</p>'}`;
+    const grants = canGrant() && ['customers','serviceItems','mallOrders'].includes(activeTab)
+      ? '<div class="crm-toolbar">' + control('成员授权','member-permissions','','soft-button') + '</div>' : '';
+    return `${topTabs()}${grants}${rendered.body || '<p class="crm-empty" role="status">正在加载客户管理…</p>'}`;
   }
 
   function mount(container) {
@@ -337,7 +338,7 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
   function pushNav(entry) {
     const top = navStack.at(-1);
     if (top && top.name === entry.name && (top.id || '') === (entry.id || '')) return;
-    if (['customers', 'service-items', 'mall-orders', 'handover'].includes(entry.name)) {
+    if (['customers', 'service-items', 'mall-orders', 'member-permissions'].includes(entry.name)) {
       navStack = [entry];
     } else {
       navStack.push(entry);
@@ -395,8 +396,9 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
   async function enter() {
     if (!accessInfo) await updateAccess();
     const tabs = availableTabs();
+    if (!tabs.length && canGrant()) return loadPermissionView(true);
     if (!tabs.length) {
-      rendered = { heading: '客户管理', body: '<p class="crm-empty">当前账号未分配客户管理或授权交接权限。</p>', bind: null };
+      rendered = { heading: '客户管理', body: '<p class="crm-empty">当前账号未分配客户管理或成员授权权限。</p>', bind: null };
       mount();
       return;
     }
@@ -676,7 +678,7 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
         const d = await signedFetch('GET', `/customers/${encodeURIComponent(customerId)}`);
         existing = d.customer;
       }
-      const assignees = canHandover() ? await ensureOwners() : [];
+      const assignees = canGrant() ? await ensureOwners() : [];
       const currentGrantIds = new Set((existing?.grantedUsers || []).map(u => u.id));
       const writeKey = writeKeyFor(`cust:${customerId || 'new'}`);
 
@@ -697,7 +699,7 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
           <div data-crm-dup></div>
           <label>公司/机构<input name="company" maxlength="150" value="${value(existing?.company || '')}"></label>
           <label>备注<textarea name="notes" rows="3" maxlength="1000">${value(existing?.notes || '')}</textarea></label>
-          ${canHandover() && assignees.length ? `<fieldset><legend>授权跟进人（多选）</legend>
+          ${canGrant() && assignees.length ? `<fieldset><legend>授权跟进人（多选）</legend>
             ${assignees.map(u => `<label class="crm-check"><input type="checkbox" name="grantedUserIds" value="${value(u.id)}" ${currentGrantIds.has(u.id) ? 'checked' : ''}>${value(u.name)}${u.department ? ` (${value(u.department)})` : ''}</label>`).join('')}
           </fieldset>` : ''}
           <p class="crm-error" role="alert" data-crm-form-error></p>
@@ -1013,6 +1015,7 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
           <div><dt>归属部门</dt><dd>${value(b.department || '公共/未分部门')}</dd></div>
           <div><dt>经办人</dt><dd>${value(b.recordedByName || b.ownerName || '未指定')}</dd></div>
           <div><dt>关联客户</dt><dd>${value(b.customerName || (b.customerId ? '受保护客户' : '公开/多客事项'))}</dd></div>
+          ${detail.successor ? '<div><dt>接任人</dt><dd>' + value(detail.successor.name) + '</dd></div>' : ''}
           <div><dt>协同参与</dt><dd>${value(parts.map(p => p.name).join('、') || '无')}</dd></div>
           <div><dt>说明</dt><dd>${value(b.notes || '无')}</dd></div>
         </dl>
@@ -1038,7 +1041,7 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
     pushNav({ name: isEdit ? 'edit-service-item' : 'new-service-item', id: arg });
     showPage(isEdit ? '编辑服务事项' : '登记服务事项', '<p class="crm-empty" role="status">正在准备表单…</p>');
     try {
-      const [detail, customers, emps] = await Promise.all([
+      const [detail, customers, candidates] = await Promise.all([
         isEdit ? signedFetch('GET', `/service-items/${encodeURIComponent(targetId)}`) : Promise.resolve(null),
         ensureCustomersForPicker(),
         ensureEmployees()
@@ -1046,7 +1049,9 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
       const b = detail?.business || null;
       const selectedCustId = isEdit ? (b?.customerId || '') : preCustomerId;
       const selectedRecorder = b?.recordedBy || b?.ownerId || user()?.id || '';
-      const partIds = new Set((detail?.participants || []).map(p => p.id));
+      const emps = Array.from(new Map([...candidates, ...(detail?.participants || [])]
+        .filter(p => p.id !== selectedRecorder).map(p => [p.id, p])).values());
+      const partIds = new Set((detail?.participants || []).map(p => p.id).filter(id => id !== selectedRecorder));
       const writeKey = writeKeyFor(`item:${targetId || 'new'}`);
 
       const custOptions = (list, selected) => `<option value="">不关联特定客户（公开/多客事项）</option>${list.map(c => `<option value="${value(c.id)}" ${c.id === selected ? 'selected' : ''}>${value(c.name)}${c.phone ? ` (${value(c.phone)})` : ''}</option>`).join('')}`;
@@ -1069,10 +1074,7 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
             <select name="customerId">${custOptions(customers, selectedCustId)}</select>
           </div>
           ${accessInfo?.managementWrite ? `<label>归属部门<input name="department" maxlength="60" value="${value(b?.department || user()?.department || '')}"></label>` : ''}
-          <label>经办人<select name="recordedBy">
-            ${emps.map(e => `<option value="${value(e.id)}" ${e.id === selectedRecorder ? 'selected' : ''}>${value(e.name)}${e.department ? ` (${value(e.department)})` : ''}</option>`).join('')}
-            ${!emps.some(e => e.id === selectedRecorder) && selectedRecorder ? `<option value="${value(selectedRecorder)}" selected>${value(b?.recordedByName || selectedRecorder)}</option>` : ''}
-          </select></label>
+          <p class="crm-item-note">经办人 · ${value(isEdit ? b.recordedByName || b.ownerName || '历史未记录' : user()?.name + '（本人）')}</p>
           <fieldset><legend>协同参与人 <span data-crm-part-count>已选 ${partIds.size} / ${empCount} 人${limitNote}</span></legend>
             ${emps.map(e => `<label class="crm-check"><input type="checkbox" name="participants" value="${value(e.id)}" ${partIds.has(e.id) ? 'checked' : ''}>${value(e.name)}${e.department ? ` (${value(e.department)})` : ''}</label>`).join('')}
           </fieldset>
@@ -1110,15 +1112,12 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
           e.preventDefault();
           const errEl = form.querySelector('[data-crm-form-error]');
           errEl.textContent = '';
-          const recorder = form.querySelector('[name=recordedBy]')?.value || user()?.id || '';
           const payload = {
             customerId: pickerSelect.value || null,
             kind: form.querySelector('[name=kind]').value,
             title: form.querySelector('[name=title]').value.trim(),
             businessDate: form.querySelector('[name=businessDate]').value,
             status: form.querySelector('[name=status]').value,
-            ownerId: recorder,
-            recordedBy: recorder,
             department: form.querySelector('[name=department]') ? form.querySelector('[name=department]').value.trim() : null,
             participants: boxes.filter(bEl => bEl.checked).map(bEl => bEl.value),
             notes: form.querySelector('[name=notes]').value.trim()
@@ -1312,12 +1311,11 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
     });
   }
 
-  // ======================== 4. 权限交接 (Quick Mobile Delegation & A -> B Handover) ========================
-
-  async function loadHandoverView(skipPush = false) {
-    activeTab = 'handover';
-    if (!skipPush) pushNav({ name: 'handover', id: '' });
-    showPage('权限交接', '<p class="crm-empty" role="status">正在加载权限与成员名单…</p>');
+  // 日常授权，不办理离职。
+  async function loadPermissionView(skipPush = false) {
+    activeTab = 'member-permissions';
+    if (!skipPush) pushNav({ name: 'member-permissions', id: '' });
+    showPage('成员授权', '<p class="crm-empty" role="status">正在加载权限与成员名单…</p>');
     try {
       permissionMeta = await signedFetch('GET', '/permissions/meta');
       const usersList = permissionMeta?.manageableUsers || [];
@@ -1326,28 +1324,7 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
       const templates = permissionMeta?.templates || [];
 
       const userOpts = usersList.map(u => `<option value="${value(u.id)}">${value(u.name)}${u.department ? ` (${value(u.department)})` : ''}</option>`).join('');
-      const scopeHint = permissionMeta?.departmentManager && !permissionMeta?.globalManager
-        ? '部门主管模式：仅可在自己持有权限和本部门成员（员工/团队长）范围内转授或移交，上级收权后将自动级联清理。'
-        : '全局管理模式：可配置成员细粒度权限包与执行 A → B 一键权限/客户移交。';
-
       const html = `<section class="crm-section">
-          <header><h3>一键权限移交（A → B）</h3></header>
-          <p class="crm-item-note">${scopeHint}</p>
-          <form class="crm-form" data-crm-handover-form>
-            <label>原经办人 (A)<select name="fromUserId" required>${userOpts}</select></label>
-            <label>接任人 (B)<select name="toUserId" required>${userOpts}</select></label>
-            <label class="crm-check"><input type="checkbox" name="transferAll" checked>移交全部可交接权限及客户授权</label>
-            <div data-crm-handover-perms hidden>
-              <fieldset><legend>仅移交指定权限</legend>
-                ${assignablePerms.map(p => `<label class="crm-check"><input type="checkbox" name="handoverPerm" value="${value(p)}">${value(PERMISSION_LABELS[p] || p)}</label>`).join('')}
-              </fieldset>
-            </div>
-            <p class="crm-error" role="alert" data-crm-handover-err></p>
-            <div data-crm-handover-result></div>
-            <div class="crm-toolbar"><button type="submit" class="primary-button">确认移交</button></div>
-          </form>
-        </section>
-        <section class="crm-section">
           <header><h3>快捷成员调权</h3></header>
           <form class="crm-form" data-crm-quick-perm-form>
             <label>选择成员<select name="targetUserId" required><option value="">请选择成员</option>${userOpts}</select></label>
@@ -1357,34 +1334,7 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
           </form>
         </section>`;
 
-      showPage('权限交接', html, root => {
-        const hForm = root.querySelector('[data-crm-handover-form]');
-        const allBox = hForm.querySelector('[name=transferAll]');
-        const permsWrap = hForm.querySelector('[data-crm-handover-perms]');
-        const toSel = hForm.querySelector('[name=toUserId]');
-        if (usersList.length > 1 && toSel) toSel.selectedIndex = 1;
-        allBox?.addEventListener('change', () => { permsWrap.hidden = allBox.checked; });
-
-        hForm.addEventListener('submit', async e => {
-          e.preventDefault();
-          const errEl = hForm.querySelector('[data-crm-handover-err]');
-          const resEl = hForm.querySelector('[data-crm-handover-result]');
-          errEl.textContent = '';
-          resEl.innerHTML = '';
-          const payload = {
-            fromUserId: hForm.querySelector('[name=fromUserId]').value,
-            toUserId: hForm.querySelector('[name=toUserId]').value,
-            transferAll: allBox.checked,
-            permissions: allBox.checked ? [] : Array.from(hForm.querySelectorAll('[name=handoverPerm]:checked')).map(i => i.value),
-            customerIds: []
-          };
-          try {
-            const res = await signedFetch('POST', '/permissions/handover', payload);
-            resEl.innerHTML = `<p class="crm-empty" role="status">移交完成：权限 ${res.transferredPermissions} 项 · 客户授权 ${res.transferredCustomers} 个${res.cascadedRevocations ? ` · 级联清理 ${res.cascadedRevocations} 项` : ''}</p>`;
-            notify('权限移交完成');
-          } catch (error) { errEl.textContent = error.message || '移交失败'; }
-        });
-
+      showPage('成员授权', html, root => {
         const qForm = root.querySelector('[data-crm-quick-perm-form]');
         const targetSel = qForm.querySelector('[name=targetUserId]');
         const bodyBox = qForm.querySelector('[data-crm-quick-perm-body]');
@@ -1460,7 +1410,7 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
         });
       });
     } catch (error) {
-      showError('权限交接', error, 'handover', '');
+      showError('成员授权', error, 'member-permissions', '');
     }
   }
 
@@ -1715,7 +1665,7 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
     if (name === 'mall-import') return showMallImportView(skipPush);
     if (name === 'download-template') return downloadTemplate();
     if (name === 'export-ledger') return exportLedger();
-    if (name === 'handover') return loadHandoverView(skipPush);
+    if (name === 'member-permissions') return loadPermissionView(skipPush);
     return enter();
   }
 

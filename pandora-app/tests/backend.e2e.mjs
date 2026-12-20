@@ -49,8 +49,9 @@ try {
   await employee.reload();await employee.locator('.dashboard-page').waitFor();
   await action(employee,'task',request.taskId);
   await employee.locator('[name=note]').fill('核心功能已验收');
-  await mutation(employee,`/tasks/${request.taskId}/progress`,()=>employee.getByRole('button',{name:'保存进展',exact:true}).click());await close(employee);
-  await action(employee,'task',request.taskId);await action(employee,'complete',request.taskId);
+  await mutation(employee,`/tasks/${request.taskId}/progress`,()=>employee.getByRole('button',{name:'保存进展',exact:true}).click());
+  await employee.locator('#modal .history-item').filter({hasText:'核心功能已验收'}).waitFor();
+  await action(employee,'complete',request.taskId);
   await mutation(employee,`/tasks/${request.taskId}/complete`,()=>action(employee,'confirm-complete',request.taskId));await close(employee);
   const token=await employee.evaluate(()=>localStorage.getItem('pandora.token'));
   const headers={Authorization:'Bearer '+token};
@@ -59,11 +60,11 @@ try {
   const saved=await taskDetail.json();
   assert.equal(saved.status,'done');assert.ok(saved.completedAt);assert.ok(saved.history.some(h=>h.text.includes('核心功能已验收')));
 
-  await employee.locator('.nav [data-route=logs]').click();await action(employee,'new-log');
+  await employee.locator('.nav [data-route=mine]').click();
   await employee.locator('[data-action=new-log-date]').first().click();
   await employee.locator('[data-form=log] [name=content]').fill('第一版工作记录');
   const log=await mutation(employee,'/logs',()=>employee.getByRole('button',{name:'保存日志',exact:true}).click());await close(employee);
-  await action(employee,'log',log.id);await action(employee,'edit-log',log.id);
+  await action(employee,'edit-log',log.id);
   await employee.locator('[data-form=log] [name=content]').fill('第二版工作记录');
   await mutation(employee,'/logs',()=>employee.getByRole('button',{name:'保存日志',exact:true}).click());await close(employee);
   const savedLog=(await workspace(employee)).db.logs.find(l=>l.id===log.id);
@@ -89,6 +90,12 @@ try {
   await action(employee,'highlight',highlight.id);
   assert.match(await employee.locator('#modal').innerText(),/真实发布事项/);
   assert.equal(await employee.locator('#modal script').count(),0);
+  const note=employee.locator('[data-form=event-note] [name=content]');
+  await note.fill('我的私人备注');
+  await mutation(employee,'/my-note',()=>employee.locator('[data-form=event-note] button[type=submit]').click(),'PUT');
+  await employee.locator('#modal [data-close]').click();
+  await action(employee,'highlight',highlight.id);
+  await employee.waitForFunction(()=>document.querySelector('[data-form=event-note] [name=content]')?.value==='我的私人备注');
   for (const width of [360,390]) {
     await employee.setViewportSize({width,height:844});
     const dialog=employee.locator('#modal');

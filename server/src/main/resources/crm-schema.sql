@@ -291,3 +291,20 @@ CREATE TABLE IF NOT EXISTS crm_store_sync_state (
   external_version BIGINT NOT NULL,
   PRIMARY KEY (source_name, item_kind, external_id)
 );
+
+CREATE TABLE IF NOT EXISTS crm_item_successors (
+  business_id VARCHAR(36) PRIMARY KEY,
+  user_id VARCHAR(30) NOT NULL,
+  FOREIGN KEY (business_id) REFERENCES crm_business(id) ON DELETE CASCADE,
+  FOREIGN KEY (user_id) REFERENCES users(id),
+  INDEX idx_item_successor_user (user_id)
+);
+
+CREATE TABLE IF NOT EXISTS private_event_notes (
+  event_id VARCHAR(60) NOT NULL,
+  user_id VARCHAR(30) NOT NULL,
+  content VARCHAR(1000) NOT NULL,
+  PRIMARY KEY(event_id,user_id),
+  FOREIGN KEY (event_id) REFERENCES highlights(id) ON DELETE CASCADE,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);

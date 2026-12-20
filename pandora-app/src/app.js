@@ -23,7 +23,7 @@ const state = { token: localStorage.getItem('pandora.token'), user: null, route:
   taskSearch: { key: '', page: 1, items: [], total: 0, totalPages: 1, loading: false, error: '' },
   taskLookup: {},
   calendarLogs: { weeks: {}, loading: {}, errors: {} } };
-const APP_VERSION = '0.5.38';
+const APP_VERSION = '0.5.39';
 let observedToday = dateKey(), midnightTimer, deferredRender = false, deferredTodoDate = '', workspaceLoad = 0;
 let todoDateVersion = 0;
 let sessionCheck = null;
@@ -1231,8 +1231,17 @@ async function directoryAction(name,id) {
 function highlightsDetail(kind = 'company', id = '') {
   const titles = {company:'事件纪',dispatch:'派发任务'};
   const items = (state.db.highlights || []).filter(h => h.kind === kind && h.enabled !== false && (!id || h.id === id)).sort((a,b) => a.position - b.position);
-  const body = `<div class="highlight-dialog-list">${items.map(h => `<article class="announcement"><span class="announcement-tag">第 ${h.position} 项</span><h3>${esc(h.title)}</h3><p class="log-content">${esc(h.content)}</p>${h.taskId ? button('查看关联任务','task',h.taskId,'soft-button') : ''}</article>`).join('') || '<p class="detail-copy">暂无展示内容</p>'}</div>`;
+  const body = `<div class="highlight-dialog-list">${items.map(h => `<article class="announcement"><span class="announcement-tag">第 ${h.position} 项</span><h3>${esc(h.title)}</h3><p class="log-content">${esc(h.content)}</p>${h.taskId ? button('查看关联任务','task',h.taskId,'soft-button') : ''}${kind === 'company' ? (id
+    ? '<form class="modal-form" data-form="event-note" data-id="' + esc(id) + '"><label>我的备注 · 仅自己可见<textarea disabled rows="3" maxlength="1000" name="content" placeholder="正在读取…"></textarea></label><button disabled type="submit" class="soft-button">保存备注</button></form>'
+    : button('我的备注','highlight',h.id,'soft-button')) : ''}</article>`).join('') || '<p class="detail-copy">暂无展示内容</p>'}</div>`;
   open(id ? items[0]?.title || '重要事项' : titles[kind], body);
+  const note = modal.querySelector('[data-form="event-note"]');
+  if (note) api('/events/' + encodeURIComponent(id) + '/my-note').then(result => {
+    if (!note.isConnected) return;
+    note.elements.content.value = result.content || '';
+    note.elements.content.placeholder = '写下个人提醒，清空后保存可删除';
+    note.elements.content.disabled = note.querySelector('button').disabled = false;
+  }).catch(() => { note.elements.content.placeholder = '读取失败，请重新打开事件'; });
 }
 
 const kindLabel = k => ({ create: '创建', edit: '编辑', delete: '删除' }[k]);
@@ -2125,6 +2134,12 @@ document.addEventListener('submit', async e => {
       ...(deleting || id ? {reviewers} : {})
     }), deleting ? '删除申请已提交' : id ? '任务修改申请已提交' : '任务创建申请已提交'));
   }
+  if (form.dataset.form === 'event-note') return submitOnce(form, async () => {
+    try {
+      await api('/events/' + encodeURIComponent(id) + '/my-note', {method:'PUT', body:JSON.stringify({content:v.content})});
+      notify(v.content.trim() ? '个人备注已保存' : '备注已删除');
+    } catch (error) { notify(error.message,true); }
+  });
   if (form.dataset.form === 'note') return submitOnce(form, async () => {
     const keepTask = modal.open && modal.dataset.task === id;
     const ok = await save(() => submitWrite(form,`/tasks/${encodeURIComponent(id)}/progress`,{text:v.note}),'工作进展已保存',{keepOpen:keepTask});

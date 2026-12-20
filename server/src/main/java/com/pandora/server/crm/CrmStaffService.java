@@ -25,7 +25,9 @@ public class CrmStaffService {
     private static final int MAX_PDF_BYTES = 8 * 1024 * 1024;
     private static final String CONTRACT_COLUMNS = """
             SELECT c.id, c.user_id, u.name AS employee_name, c.contract_type, c.title,
-                   c.starts_on, c.ends_on, c.indefinite, c.active, c.file_name, c.renewed_from_id
+                   c.starts_on, c.ends_on, c.indefinite, CASE WHEN c.active=TRUE AND NOT EXISTS
+                     (SELECT 1 FROM crm_contracts n WHERE n.renewed_from_id=c.id AND n.active=TRUE
+                     AND n.starts_on<=:effectiveDay) THEN TRUE ELSE FALSE END AS active, c.file_name, c.renewed_from_id
             FROM crm_contracts c JOIN users u ON u.id=c.user_id
             """;
 
@@ -94,7 +96,8 @@ public class CrmStaffService {
                        AND c.active=TRUE AND c.starts_on<=:today AND c.ends_on>:cutoff) THEN 'VALID'
                        WHEN EXISTS (SELECT 1 FROM crm_contracts c WHERE c.user_id=u.id
                        AND c.active=TRUE AND c.starts_on<=:today AND c.ends_on>=:today) THEN 'EXPIRING'
-                       WHEN EXISTS (SELECT 1 FROM crm_contracts c WHERE c.user_id=u.id AND c.indefinite=FALSE AND c.ends_on<:today) THEN 'EXPIRED'
+                       WHEN EXISTS (SELECT 1 FROM crm_contracts c WHERE c.user_id=u.id AND c.active=TRUE AND c.starts_on>:today) THEN 'PENDING'
+                       WHEN EXISTS (SELECT 1 FROM crm_contracts c WHERE c.user_id=u.id AND c.indefinite=FALSE AND c.ends_on<:today AND c.active=TRUE) THEN 'EXPIRED'
                        ELSE 'MISSING' END AS contract_status,
                   CASE WHEN NOT EXISTS (SELECT 1 FROM crm_contracts c WHERE c.user_id=u.id) THEN TRUE
                        WHEN EXISTS (SELECT 1 FROM crm_contracts c WHERE c.user_id=u.id AND c.active=TRUE
@@ -179,8 +182,8 @@ public class CrmStaffService {
                 """).param(userId).query(ContractAttachment.class).list()
                 .forEach(a -> attMap.computeIfAbsent(a.contractId(), k -> new ArrayList<>()).add(a));
 
-        List<Contract> contracts = db.sql(CONTRACT_COLUMNS + "WHERE c.user_id=? ORDER BY COALESCE(c.ends_on, '9999-12-31') DESC, c.id")
-                .param(userId).query((rs, row) -> new Contract(
+        List<Contract> contracts = db.sql(CONTRACT_COLUMNS + "WHERE c.user_id=:staffId ORDER BY COALESCE(c.ends_on, '9999-12-31') DESC, c.id")
+                .param("staffId",userId).param("effectiveDay",today()).query((rs, row) -> new Contract(
                         rs.getString("id"), rs.getString("user_id"), rs.getString("employee_name"),
                         rs.getString("title"), rs.getObject("starts_on", LocalDate.class),
                         rs.getObject("ends_on", LocalDate.class), rs.getBoolean("active"),
@@ -317,6 +320,18 @@ public class CrmStaffService {
         } else {
             db.sql("SELECT id FROM crm_contracts WHERE id=? AND user_id=? FOR UPDATE")
                     .params(id, userId).query(String.class).optional().orElseThrow(() -> missing("合同"));
+            if (input.active()) {
+                String parent = db.sql("SELECT COALESCE(renewed_from_id,'') FROM crm_contracts WHERE id=?")
+                        .param(id).query(String.class).single();
+                if (!parent.isEmpty()) {
+                    if (db.sql("SELECT COUNT(*) FROM crm_contracts WHERE id=? AND storage_key IS NULL AND file_data IS NULL")
+                            .param(id).query(Integer.class).single() > 0) throw invalid("正式续签须先上传已签 PDF");
+                    checkRenewal(parent, id, input.startsOn());
+                }
+                if (db.sql("SELECT COUNT(*) FROM crm_contracts WHERE renewed_from_id=? AND active=TRUE AND (?=TRUE OR starts_on<=?)")
+                        .params(id, indefinite, endsOn == null ? input.startsOn() : endsOn).query(Integer.class).single()>0)
+                    throw invalid("原合同与续签日期重叠");
+            }
             db.sql("UPDATE crm_contracts SET contract_type=?, title=?, starts_on=?, ends_on=?, indefinite=?, active=? WHERE id=?")
                     .params(type.name(), input.title().strip(), input.startsOn(), endsOn, indefinite, input.active(), id).update();
         }
@@ -348,8 +363,15 @@ public class CrmStaffService {
         return contractId;
     }
 
-    @Transactional
-    public String renewContract(Actor actor, String userId, String oldContractId, ContractInput input) {
+    private void checkRenewal(String parent, String id, LocalDate start) {
+        if (db.sql("SELECT COUNT(*) FROM crm_contracts WHERE id=? AND (ends_on IS NULL OR ends_on>=?)")
+                .params(parent, start).query(Integer.class).single()>0) throw invalid("续签日期须晚于原合同结束日");
+        if (db.sql("SELECT COUNT(*) FROM crm_contracts WHERE renewed_from_id=? AND active=TRUE AND id<>?")
+                .params(parent,id).query(Integer.class).single()>0) throw invalid("已有正式续签合同");
+    }
+
+    @Transactional(rollbackFor = IOException.class)
+    public String renewContract(Actor actor, String userId, String oldContractId, ContractInput input, MultipartFile file) throws IOException {
         actor.require(Permission.HR_ONBOARDING);
         boolean indefinite = Boolean.TRUE.equals(input.indefinite());
         ContractType type = input.contractType() == null ? ContractType.LABOR : input.contractType();
@@ -357,13 +379,17 @@ public class CrmStaffService {
         lockEmployee(userId);
         db.sql("SELECT id FROM crm_contracts WHERE id=? AND user_id=? FOR UPDATE")
                 .params(oldContractId, userId).query(String.class).optional().orElseThrow(() -> missing("原合同"));
-        db.sql("UPDATE crm_contracts SET active=FALSE WHERE id=?").param(oldContractId).update();
+        if (input.active()) {
+            validatePdf(file);
+            checkRenewal(oldContractId, "", input.startsOn());
+        }
         String newContractId = newId();
         db.sql("""
                 INSERT INTO crm_contracts (id, user_id, contract_type, title, starts_on, ends_on, indefinite, active, renewed_from_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """).params(newContractId, userId, type.name(), input.title().strip(), input.startsOn(), endsOn, indefinite,
                 input.active(), oldContractId).update();
+        if (file != null && !file.isEmpty()) saveFile(actor, newContractId, file);
         return newContractId;
     }
 
@@ -510,9 +536,10 @@ public class CrmStaffService {
         LocalDate today = today();
         return db.sql(CONTRACT_COLUMNS + """
                 WHERE c.active=TRUE AND c.indefinite=FALSE AND c.ends_on IS NOT NULL
-                  AND c.ends_on BETWEEN ? AND ?
+                  AND NOT EXISTS (SELECT 1 FROM crm_contracts n WHERE n.renewed_from_id=c.id AND n.active=TRUE)
+                  AND c.starts_on<=:effectiveDay AND c.ends_on BETWEEN :effectiveDay AND :endDay
                 ORDER BY c.ends_on, c.id
-                """).params(today, today.plusDays(reminderDays))
+                """).param("effectiveDay",today).param("endDay",today.plusDays(reminderDays))
                 .query((rs, row) -> new Contract(
                         rs.getString("id"), rs.getString("user_id"), rs.getString("employee_name"),
                         rs.getString("title"), rs.getObject("starts_on", LocalDate.class),
@@ -536,11 +563,12 @@ public class CrmStaffService {
         if (recipients.isEmpty()) return;
         LocalDate today = today();
         List<ExpiringContract> contracts = db.sql("""
-                SELECT id, ends_on FROM crm_contracts
-                WHERE active=TRUE AND indefinite=FALSE AND ends_on IS NOT NULL
-                  AND ends_on BETWEEN ? AND ?
+                SELECT id, ends_on FROM crm_contracts c
+                WHERE NOT EXISTS (SELECT 1 FROM crm_contracts n WHERE n.renewed_from_id=c.id AND n.active=TRUE)
+                  AND active=TRUE AND indefinite=FALSE AND ends_on IS NOT NULL
+                  AND starts_on<=? AND ends_on BETWEEN ? AND ?
                 ORDER BY ends_on, id FOR UPDATE
-                """).params(today, today.plusDays(reminderDays)).query(ExpiringContract.class).list();
+                """).params(today,today, today.plusDays(reminderDays)).query(ExpiringContract.class).list();
         for (ExpiringContract contract : contracts) {
             boolean sent = db.sql("SELECT contract_id FROM crm_contract_reminders WHERE contract_id=? AND ends_on=? FOR UPDATE")
                     .params(contract.id(), contract.endsOn()).query(String.class).optional().isPresent();

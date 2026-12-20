@@ -131,13 +131,7 @@ public class CrmController {
 
     @PostMapping("/crm/permissions/handover")
     public HandoverResult handover(@AuthenticationPrincipal UserDetails user, @Valid @RequestBody HandoverInput input) {
-        HandoverResult result = access.handover(actor(user), input);
-        String fromName = users.findById(input.fromUserId()).map(User::getName).orElse(input.fromUserId());
-        String toName = users.findById(input.toUserId()).map(User::getName).orElse(input.toUserId());
-        audit(user, "权限移交", fromName + " → " + toName,
-                "移交权限 " + result.transferredPermissions() + " 项 · 客户授权 " + result.transferredCustomers() + " 个"
-                        + (result.cascadedRevocations() > 0 ? " · 级联回收 " + result.cascadedRevocations() + " 项" : ""));
-        return result;
+        throw CrmAccessService.invalid("请在 Web 人事与账号中办理离职交接");
     }
 
     @GetMapping("/admin/crm/roles/{id}")
@@ -155,6 +149,14 @@ public class CrmController {
     }
 
     // ======================== 「人事与账号」原子入职建号与停用交接 ========================
+
+    @PostMapping(path = "/hr/onboarding/preview", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<Map<String,String>> preview(@AuthenticationPrincipal UserDetails user,
+            @RequestPart("contractFile") MultipartFile pdf) throws IOException {
+        actor(user).require(Permission.HR_ONBOARDING);
+        return ResponseEntity.ok().header("Cache-Control", "no-store")
+                .body(ContractReader.preview(staff.validatePdf(pdf).fileData()));
+    }
 
     @PostMapping(path = "/hr/onboarding", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public OnboardingResult onboard(@AuthenticationPrincipal UserDetails user,
@@ -211,6 +213,11 @@ public class CrmController {
         );
     }
 
+    @GetMapping("/hr/users/{id}/offboard")
+    public Map<String,Integer> checklist(@AuthenticationPrincipal UserDetails user, @PathVariable String id) {
+        return hrOnboarding.checklist(actor(user),id);
+    }
+
     @PostMapping("/hr/users/{id}/offboard")
     public HandoverResult offboard(@AuthenticationPrincipal UserDetails user,
                                    @PathVariable String id,
@@ -224,7 +231,9 @@ public class CrmController {
                 + (result.transferredPermissions() > 0 || result.transferredCustomers() > 0
                     ? "（移交权限 " + result.transferredPermissions() + " 项、客户 " + result.transferredCustomers() + " 个）" : "")
                 + (result.cascadedRevocations() > 0 ? " · 级联回收 " + result.cascadedRevocations() + " 项" : "");
-        audit(user, "停用成员并处理交接", target, summary);
+        if (input != null && input.departedOn()!=null) summary += " · 离职日 " + input.departedOn();
+        if (input != null && input.successorUserId()!=null) summary += " · 接任人 " + users.findById(input.successorUserId()).map(User::getName).orElse("");
+        audit(user, input != null && input.temporary() ? "临时停用成员" : "停用成员并处理交接", target, summary);
         return result;
     }
 
@@ -440,10 +449,19 @@ public class CrmController {
         return Map.of("id", saved);
     }
 
-    @PostMapping("/crm/staff/{id}/contracts/{contract}/renew")
+    @PostMapping(path="/crm/staff/{id}/contracts/{contract}/renew", consumes=MediaType.MULTIPART_FORM_DATA_VALUE)
+    public Map<String,String> signedRenewal(@AuthenticationPrincipal UserDetails user, @PathVariable String id,
+            @PathVariable String contract, @Valid @RequestPart("payload") ContractInput input,
+            @RequestPart(value="file",required=false) MultipartFile file) throws IOException {
+        String saved = staff.renewContract(actor(user),id,contract,input,file);
+        audit(user,"续签劳动合同",users.findById(id).map(User::getName).orElse(id),input.active() ? "已签署" : "草稿");
+        return Map.of("id",saved);
+    }
+
+    @PostMapping(path="/crm/staff/{id}/contracts/{contract}/renew", consumes=MediaType.APPLICATION_JSON_VALUE)
     public Map<String, String> renewContract(@AuthenticationPrincipal UserDetails user, @PathVariable String id,
-                                             @PathVariable String contract, @Valid @RequestBody ContractInput input) {
-        String saved = staff.renewContract(actor(user), id, contract, input);
+                                             @PathVariable String contract, @Valid @RequestBody ContractInput input) throws IOException {
+        String saved = staff.renewContract(actor(user), id, contract, input, null);
         String target = users.findById(id).map(User::getName).orElse(id);
         String endLabel = Boolean.TRUE.equals(input.indefinite()) ? "长期有效" : String.valueOf(input.endsOn());
         audit(user, "续签劳动合同", target, input.startsOn() + " 至 " + endLabel);

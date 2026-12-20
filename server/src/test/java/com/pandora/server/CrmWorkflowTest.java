@@ -423,7 +423,9 @@ class CrmWorkflowTest {
         request("GET", APP + "/business/" + business, "crm-fin", null).andExpect(status().isForbidden());
         data.put("ownerId", participant);
         request("PUT", APP + "/business/" + business, owner, data).andExpect(status().isOk());
-        request("PUT", APP + "/business/" + business, participant, data).andExpect(status().isOk());
+        request("GET", APP + "/business/" + business, owner, null)
+                .andExpect(jsonPath("$.business.recordedBy").value(owner));
+        request("PUT", APP + "/business/" + business, participant, data).andExpect(status().isForbidden());
         request("GET", "/api/crm/summary/business", participant, null)
                 .andExpect(jsonPath("$[?(@.id == '" + business + "')]").isNotEmpty())
                 .andExpect(jsonPath("$[0].title").doesNotExist());

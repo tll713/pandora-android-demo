@@ -26,6 +26,7 @@ import static com.pandora.server.crm.CrmData.*;
  */
 @Service
 public class HrOnboardingService {
+    private final org.springframework.jdbc.core.simple.JdbcClient db;
     private final UserService userService;
     private final UserRepository userRepository;
     private final CrmStaffService staffService;
@@ -37,7 +38,8 @@ public class HrOnboardingService {
     public HrOnboardingService(UserService userService, UserRepository userRepository,
                                CrmStaffService staffService, CrmAccessService accessService,
                                @Autowired(required = false) FileStorageService fileStorage,
-                               TransactionTemplate transactions) {
+                               TransactionTemplate transactions, org.springframework.jdbc.core.simple.JdbcClient db) {
+        this.db = db;
         this.userService = userService;
         this.userRepository = userRepository;
         this.staffService = staffService;
@@ -149,17 +151,65 @@ public class HrOnboardingService {
         }
     }
 
+    private static final String OPEN_TASKS = """
+            SELECT t.id FROM tasks t JOIN task_owners o ON o.task_id=t.id
+            WHERE t.deleted=FALSE AND t.status<>'DONE' AND o.user_id=? ORDER BY t.id
+            """;
+    private static final String OPEN_ITEMS = """
+            SELECT b.id FROM crm_business b LEFT JOIN crm_item_successors r ON r.business_id=b.id
+            WHERE b.kind<>'MALL_ORDER' AND b.status IN ('PLANNED','IN_PROGRESS')
+              AND COALESCE(r.user_id,b.recorded_by,b.owner_id)=? ORDER BY b.id
+            """;
+
+    public java.util.Map<String,Integer> checklist(Actor actor, String id) {
+        actor.require(Permission.HR_ONBOARDING);
+        requireManageableRole(actor,userRepository.findById(id).orElseThrow(() -> missing("员工")).getRole());
+        int pending = db.sql("""
+                SELECT COUNT(*) FROM change_requests WHERE status='PENDING'
+                AND (reviewer_id=? OR reviewers_json LIKE ? OR proposer_id=?)
+                """).params(id,"%\"" + id + "\"%",id).query(Integer.class).single();
+        return java.util.Map.of("tasks",db.sql(OPEN_TASKS).param(id).query(String.class).list().size(),
+                "items",db.sql(OPEN_ITEMS).param(id).query(String.class).list().size(), "pending",pending,
+                "contracts",db.sql("SELECT COUNT(*) FROM crm_contracts WHERE user_id=? AND active=TRUE")
+                        .param(id).query(Integer.class).single());
+    }
+
+    private void transferWork(String from, String to, Actor actor) {
+        var items = db.sql(OPEN_ITEMS + " FOR UPDATE").param(from).query(String.class).list();
+        if (!items.isEmpty() && db.sql("SELECT COUNT(*) FROM crm_permission_grants WHERE user_id=? AND permission='SERVICE_ITEM_MANAGE'")
+                .param(to).query(Integer.class).single()==0) throw invalid("接任人需要事项登记权限");
+        for (String item : items) {
+            db.sql("DELETE FROM crm_item_successors WHERE business_id=?").param(item).update();
+            db.sql("INSERT INTO crm_item_successors(business_id,user_id) VALUES(?,?)").params(item,to).update();
+        }
+        for (String task : db.sql(OPEN_TASKS + " FOR UPDATE").param(from).query(String.class).list()) {
+            db.sql("DELETE FROM task_owners WHERE task_id=? AND user_id=?").params(task,from).update();
+            if (db.sql("SELECT COUNT(*) FROM task_owners WHERE task_id=? AND user_id=?").params(task,to).query(Integer.class).single()==0)
+                db.sql("INSERT INTO task_owners(task_id,user_id) VALUES(?,?)").params(task,to).update();
+            db.sql("UPDATE tasks SET revision=revision+1 WHERE id=?").param(task).update();
+            db.sql("INSERT INTO task_history(task_id,at,actor_id,text) VALUES(?,CURRENT_TIMESTAMP,?,?)")
+                    .params(task,actor.id(),"离职交接：" + from + " → " + to).update();
+        }
+    }
+
     public HandoverResult offboard(Actor actor, String targetUserId, OffboardInput input) {
         actor.require(Permission.HR_ONBOARDING);
         boolean transfer = input != null && input.successorUserId() != null && !input.successorUserId().isBlank();
-        if (transfer && !actor.canManagePermissions()) throw forbidden();
+        if (transfer && !actor.managementWrite()) throw forbidden();
+        if (actor.id().equals(targetUserId)) throw forbidden();
+        if (input != null && input.temporary() && (transfer || input.archiveActiveContracts()))
+            throw invalid("临时停用不办理交接或归档");
+        if (input != null && input.departedOn()!=null && input.departedOn().isAfter(java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai"))))
+            throw invalid("离职立即生效，请勿选择未来日期");
         return transactions.execute(status -> {
             User target = userRepository.findForUpdate(targetUserId).orElseThrow(() -> missing("员工"));
             requireManageableRole(actor, target.getRole());
             HandoverResult hr = new HandoverResult(0, 0, 0);
+            if (!target.isEnabled()) throw invalid("该成员已停用");
             if (transfer) {
                 hr = accessService.handover(actor, new HandoverInput(
                         targetUserId, input.successorUserId().strip(), null, null, true));
+                transferWork(targetUserId,input.successorUserId().strip(),actor);
             }
             if (input != null && input.archiveActiveContracts()) {
                 staffService.archiveActiveContracts(targetUserId);

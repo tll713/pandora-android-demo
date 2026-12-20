@@ -151,6 +151,7 @@ await page.route('**/api/**', async route => {
   if (unauthorized) return send({ error: '登录已过期' }, 401);
   if (p === '/auth/me') return send(currentUser);
 
+  if (p.endsWith('/offboard') && method === 'GET') return send({tasks:2,items:1,pending:0,contracts:1});
   if (method === 'GET') {
     requests.push(p);
     if (failLoad && p === '/crm/staff') return send({ error: '测试数据加载失败' }, 500);
@@ -230,6 +231,8 @@ await page.route('**/api/**', async route => {
   }
 
   mutations.push({ p, method, body });
+
+  if (p === '/hr/onboarding/preview') return send({name:'测试新合伙人',gender:'女',phone:'13800138099'});
   if (p === '/hr/onboarding' && method === 'POST') {
     const newId = 'onboard-' + (users.length + 1);
     const u = { id: newId, name: '测试新合伙人', role: 'PARTNER', department: '研发部', phone: '13800138099', gender: '女', enabled: true };
@@ -350,9 +353,14 @@ try {
 
   // Atomic onboarding with indefinite contract + mandatory PDF
   await page.getByRole('button', { name: '办理入职建号', exact: true }).click();
-  await page.locator('#crm-onboard-form [name=name]').fill('测试新合伙人');
-  await page.locator('#crm-onboard-form [name=phone]').fill('13800138099');
-  await page.locator('#crm-onboard-form [name=gender]').selectOption('女');
+  await page.locator('#crm-onboard-form [name=contractFile]').setInputFiles({ name: '合伙协议.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.7') });
+  await page.locator('#crm-onboard-form [name=name]').waitFor();
+  for (const [key,v] of Object.entries({name:'测试新合伙人',gender:'女',phone:'13800138099'}))
+    assert.equal(await page.locator('#crm-onboard-form [name='+key+']').inputValue(),v);
+  await page.locator('#crm-onboard-form [name=idNumber]').fill('000000199001010001');
+  await page.locator('#crm-onboard-form [name=contractFile]').setInputFiles({ name: '更换.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.7') });
+  await page.locator('#crm-onboard-form [name=idNumber]').waitFor();
+  assert.equal(await page.locator('#crm-onboard-form [name=idNumber]').inputValue(), '');
   await page.locator('#crm-onboard-form [name=idNumber]').fill('11010119900101001X');
   await page.locator('#crm-onboard-form [name=department]').fill('研发部');
   await page.locator('#crm-onboard-form [name=role]').selectOption('PARTNER');
@@ -363,7 +371,7 @@ try {
   await page.locator('#crm-onboard-form [name=startsOn]').fill('2026-10-23');
   await page.locator('#crm-onboard-form [name=indefinite]').check();
   assert.equal(await page.locator('#crm-onboard-form [name=endsOn]').isDisabled(), true);
-  await page.locator('#crm-onboard-form [name=contractFile]').setInputFiles({ name: '合伙协议.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.7') });
+
   await page.getByRole('button', { name: '确认入职建号', exact: true }).click();
   await page.locator('#temporary-password').waitFor();
   assert.equal(await page.locator('#temporary-password').inputValue(), 'Ab2!GeneratedPass78');
@@ -373,7 +381,7 @@ try {
   // Offboard member handover modal (non-blocking)
   await page.locator('[data-action=crm-offboard][data-id=onboard-10]').click();
   await page.locator('#crm-offboard-form [name=archiveActiveContracts]').check();
-  await page.getByRole('button', { name: '确认停用并交接', exact: true }).click();
+  await page.getByRole('button', { name: '确认办理离职', exact: true }).click();
   await page.locator('#detail-dialog').waitFor({ state: 'hidden' }); await waitReload();
   assert.equal(offboards.length, 1);
 
@@ -410,14 +418,8 @@ try {
   checks.push('跨页勾选和取消客户仅提交变动');
   assert.deepEqual(assignedGrants.get('lin').map(g => g.permission).sort(), ['CUSTOMER_MANAGE', 'SERVICE_ITEM_MANAGE']);
 
-  // One-click A -> B handover modal
-  await page.locator('[data-action=crm-handover]').first().click();
-  await page.locator('#crm-handover-form [name=fromUserId]').selectOption('lin');
-  await page.locator('#crm-handover-form [name=toUserId]').selectOption('zhou');
-  await page.getByRole('button', { name: '确认移交', exact: true }).click();
-  await page.locator('#detail-dialog').waitFor({ state: 'hidden' }); await waitReload();
-  assert.equal(handovers.length, 1);
-
+  assert.equal(await page.locator('[data-action=crm-handover]').count(),0);
+  assert.equal(handovers.length,0);
   // Staff export + contract upload/download with indefinite option
   const [annualDownload] = await Promise.all([page.waitForEvent('download'), page.locator('[data-action=crm-staff-export-year]').click()]);
   assert.match(annualDownload.suggestedFilename(), /^员工事项参与统计-2026-01-01_2026-12-31\.xlsx$/);

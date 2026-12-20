@@ -439,7 +439,7 @@ class CrmPhase2WorkflowTest {
                 .andExpect(jsonPath("$.ordersCreated").value(1));
 
         // Controlled revenue delete: create received + refund, both confirmed entries are immutable
-        String biz = createBusiness("p2-admin", existingCust, "BUSINESS_VISIT", "企业参访专场", "COMPLETED", "p2-emp1", List.of("p2-plain"));
+        String biz = createBusiness("p2-emp1", existingCust, "BUSINESS_VISIT", "企业参访专场", "COMPLETED", "p2-emp1", List.of("p2-plain"));
         String recId = id("POST", "/api/crm/revenue", "p2-admin", Map.of(
                 "businessId", biz, "entryDate", today.toString(), "amount", 5000, "status", "RECEIVED", "referenceNo", "REV-1"));
         String refId = id("POST", "/api/crm/revenue", "p2-admin", Map.of(
@@ -457,9 +457,14 @@ class CrmPhase2WorkflowTest {
                 "title", "首签合同", "startsOn", "2024-05-01", "endsOn", "2026-05-01", "active", true));
         // Active contract cannot be deleted directly
         req("DELETE", "/api/crm/staff/p2-plain/contracts/" + oldContract, "p2-admin", null).andExpect(status().isBadRequest());
-        // Renew contract -> archives old contract and creates new one linked via renewedFromId
-        String renewed = id("POST", "/api/crm/staff/p2-plain/contracts/" + oldContract + "/renew", "p2-admin", Map.of(
-                "title", "续签合同", "startsOn", "2026-05-02", "endsOn", "2028-05-01", "active", true));
+        String renewPath = "/api/crm/staff/p2-plain/contracts/" + oldContract + "/renew";
+        var renewal = Map.of("title", "续签合同", "startsOn", "2026-05-02", "endsOn", "2028-05-01", "active", true);
+        req("POST", renewPath, "p2-admin", renewal).andExpect(status().isBadRequest());
+        String renewed = json.readTree(mvc.perform(multipart(renewPath)
+                .file(new MockMultipartFile("payload", "", "application/json", json.writeValueAsBytes(renewal)))
+                .file(new MockMultipartFile("file", "signed.pdf", "application/pdf", "%PDF-1.7".getBytes()))
+                .header("Authorization", "Bearer " + tokens.get("p2-admin")))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).get("id").asText();
         // Old contract referenced by renewal cannot be deleted
         req("DELETE", "/api/crm/staff/p2-plain/contracts/" + oldContract, "p2-admin", null).andExpect(status().isBadRequest());
         // Upload & download supplementary attachment

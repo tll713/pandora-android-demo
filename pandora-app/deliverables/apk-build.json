@@ -1,8 +1,8 @@
 {
-  "apk": "pandora-demo-0.5.38.apk",
-  "version": "0.5.38",
-  "versionCode": 72,
-  "sha256": "13b0dbaff268b45a7557a6fadf5e327aab2b62fe3c33ecb3d43a9450f9ea70a4",
+  "apk": "pandora-demo-0.5.39.apk",
+  "version": "0.5.39",
+  "versionCode": 74,
+  "sha256": "97bdff149122da3a9cd3b36123da1ac23cdd3e9f556f011fc0dd5bc6efff6198",
   "bytes": 128008,
   "minimumAndroid": "8.0 (API 26)",
   "targetSdk": 35,

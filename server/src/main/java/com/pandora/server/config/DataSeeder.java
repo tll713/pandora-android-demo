@@ -889,6 +889,7 @@ public class DataSeeder implements ApplicationRunner {
         jdbc.sql("INSERT INTO crm_business(id,customer_id,kind,title,business_date,status,owner_id,department,recorded_by,notes) VALUES(?,?,?,?,?,?,?,?,?,?)")
                 .params(id, customerId, kind, title, businessDate, status, ownerId, dept, ownerId, notes).update();
         for (String userId : participants) {
+            if (!"MALL_ORDER".equals(kind) && userId.equals(ownerId)) continue;
             jdbc.sql("INSERT INTO crm_participants(business_id,user_id) VALUES(?,?)")
                     .params(id, userId).update();
         }

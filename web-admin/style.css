@@ -2213,3 +2213,5 @@ label.check-label {
 .perm-row select { min-height:32px; padding:4px 8px; }
 .onboarding-section { grid-column:1 / -1; margin:8px 0 2px; padding-top:10px; border-top:1px solid var(--line); font-size:13px; font-weight:650; color:var(--green-dark); }
 .perm-chips { display:flex; flex-wrap:wrap; gap:4px; }
+
+.contract-fields{border:0;margin:0;padding:0;min-width:0}.contract-fields[hidden]{display:none}

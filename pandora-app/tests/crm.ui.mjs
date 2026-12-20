@@ -283,7 +283,7 @@ try {
   await crmTab('客户档案').waitFor();
   await crmTab('事项登记').waitFor();
   await crmTab('商城订单').waitFor();
-  await crmTab('权限交接').waitFor();
+  assert.equal(await crmTab('权限交接').count(),0);
 
   assert.equal(await modal.evaluate(el => el.open), false);
   assert.equal(await crmRoot.locator('img').count(), 0);
@@ -375,11 +375,13 @@ try {
   // Optional customer + participant 100-cap in 事项登记 form
   count = 101;
   await crmTab('事项登记').click();
+  await crmRoot.locator('.crm-overview-card').nth(5).waitFor();
   assert.equal(await crmRoot.locator('.crm-overview-card').count(), 6);
   await crm('登记事项').click();
   assert.equal(await crmRoot.locator('[name=customerId]').inputValue(), '');
   await crmRoot.locator('[data-crm-picker-search=customerId]').fill('01234567');
   await crmRoot.locator('[data-crm-picker-hint=customerId]').getByText(/共匹配/).waitFor();
+  assert.equal(await crmRoot.locator('[name=recordedBy]').count(),0);
   const participants = crmRoot.locator('[name=participants]');
   await crmRoot.getByText('已选 0 / 101 人（最多可选 100 人）', { exact: true }).waitFor();
   await participants.evaluateAll(boxes => boxes.slice(0, 100).forEach(box => box.click()));
@@ -420,11 +422,8 @@ try {
   await crmRoot.getByText('张收货', { exact: true }).waitFor();
   await crmRoot.getByText('¥299.00', { exact: true }).waitFor();
 
-  // Mobile 权限交接 A -> B handover
-  await crmTab('权限交接').click();
-  await crm('确认移交').click();
-  await crmRoot.getByText(/移交完成/).waitFor();
-  assert.equal(handoverCalls.length, 1);
+  assert.equal(await crmTab('权限交接').count(),0);
+  assert.equal(handoverCalls.length,0);
 
   await page.clock.setFixedTime(new Date(2026, 0, 15, 12));
   await page.locator('.nav [data-route=mine]').click();
@@ -526,7 +525,7 @@ try {
   await keyword.fill('sx-sample');
   await stats('筛选结果 1 条', 1, 0);
   assert.deepEqual(errors, []);
-  console.log('CRM App UI flow passed: 客户管理 4-tab layout, 4-tier hiding, optional customer SX- items, in-tab Excel import, mobile handover');
+  console.log('CRM App UI flow passed: 客户管理 3-tab layout, 4-tier hiding, optional customer SX- items, in-tab Excel import, no daily handover');
 } finally {
   await browser.close();
 }

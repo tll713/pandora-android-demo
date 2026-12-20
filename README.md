@@ -96,6 +96,21 @@ java -jar server/target/server-0.0.1-SNAPSHOT.jar --demo-staff-backfill --mode=r
 
 补录入口仅允许本机 MySQL 且必须启用演示数据配置，先核对 16 个预置账号身份，仅填充空白岗位/职责与空入职日期；撤回仅还原仍与补录结果一致的字段或删除未再编辑的新增档案，保留任何后续人工修改。
 
+## 合同与工作交接
+
+[人事操作说明](web-admin/README.md) 包括合同自动识别、续签、停用和离职交接。App 事项登记的经办人由登录身份确定，协同人员可选。打开事件纪单项可写仅自己可见的备注，清空后保存即可删除。
+
+本机旧演示库的 16 份样本可在 Windows 项目根目录用下列命令更新。仅供保留 2026 年 12 月旧版单页未签样本的本机 pandora 演示库使用，依赖 .env 的 demo 配置、宋体与黑体，以及 Python reportlab、pypdf、pymysql。预览会生成 6 页样本并备份原件，写入之前请核对 tmp/pandora-contracts/backup/manifest.json。apply 同时清除预置服务事项中与经办人重复的协同记录。切勿提交本机备份。
+
+```powershell
+python scripts/demo-contracts.py preview
+python scripts/demo-contracts.py apply
+# 如需恢复尚未二次编辑的样本及重复协同关系，保留原脚本、字体与依赖
+python scripts/demo-contracts.py rollback
+```
+
+演示文件统一使用潘多拉，工作地点假设为上海。身份、联系号码及金额均为演示占位，岗位间的薪资差异参考[国家统计局分岗位工资调查](https://www.stats.gov.cn/sj/zxfbhjd/202605/t20260515_1963707.html)，不代表实际工资或录用条件。合同结构参考[人社部门通用示范文本](https://rsj.ezhou.gov.cn/hdjl/xzzq/202205/t20220523_469368.html)。
+
 ## 本地运行
 
 本地演示模式首次升级时，为内置账号一次性初始化近 30 天的普通工作日志，按账号和日期保留部分未提交状态。旧演示日志转为普通已提交记录并去掉标题末尾的“（演示）”，所选未提交日期仅清理未修改、无评论的演示记录；本人提交、版本和评论保留。日志保存到数据库后参与提交统计；启动时及每天北京时间 00:05 只为尚未初始化、且按规则应提交的日期补齐演示日志，已删除的日志不会重新生成，本人提交、版本和评论始终保留。上述内容属于本地初始化数据，不表示员工本人曾执行提交操作，普通新建账号也不会自动生成日志。
@@ -187,7 +202,7 @@ npm.cmd run build:android -- --api-base http://10.0.2.2:8080/api --allow-http
 
 打包时用 `--api-base` 指定后端，不再修改 Java 源码或硬编码电脑 IP。上例仅用于模拟器；真机演示请填写电脑实际局域网地址，并保证同一网络。默认要求 HTTPS，只有显式 `--allow-http` 才允许本地 HTTP 演示。构建不会修改源清单或自动递增版本号。
 
-正式签名必须使用 `--release --api-base https://实际域名/api --keystore 受保护密钥路径 --key-alias 发布别名 --version-code 新整数`，并在环境变量设置 `PANDORA_KEYSTORE_PASSWORD`（可另设 `PANDORA_KEY_PASSWORD`）。正式构建拒绝 HTTP 和默认演示签名；不带 `--release` 的包始终标记为演示包。仓库已有 APK 属于旧演示产物，使用修复版本需按实际服务器地址重新构建。
+正式签名必须使用 `--release --api-base https://实际域名/api --keystore 受保护密钥路径 --key-alias 发布别名 --version-code 新整数`，并在环境变量设置 `PANDORA_KEYSTORE_PASSWORD`（可另设 `PANDORA_KEY_PASSWORD`）。正式构建拒绝 HTTP 和默认演示签名；不带 `--release` 的包始终标记为演示包。本机演示包见[安装与演示说明](pandora-app/deliverables/安装与演示说明.md)。服务器地址变化后需重新打包。
 
 ## 正式部署与升级
 

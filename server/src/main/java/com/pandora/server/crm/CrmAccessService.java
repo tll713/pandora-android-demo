@@ -243,7 +243,7 @@ public class CrmAccessService {
         Set<Job> compatJobs = deriveCompatJobs(perms);
         boolean canDelegateDept = role == User.Role.DEPT_MANAGER && hasValidDepartment(dept);
         boolean canManagePerms = managementWrite || canDelegateDept;
-        boolean canHandover = canManagePerms;
+        boolean canHandover = false; // Only available inside offboarding
         boolean canSeeLottery = role == User.Role.FOUNDER || perms.contains(Permission.LOTTERY_METRICS_VIEW);
         boolean canSeeRebate = managementRead
                 || perms.contains(Permission.REBATE_AMOUNT_VIEW)

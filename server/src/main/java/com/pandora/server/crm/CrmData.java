@@ -260,10 +260,10 @@ public final class CrmData {
 
     public record BusinessDetail(Business business, List<Employee> participants, boolean canEdit,
                                  boolean canViewCustomer, List<BusinessPayment> payments, Employee responsible,
-                                 StoreOrderDetail storeOrder) {
+                                 StoreOrderDetail storeOrder, Employee successor) {
         public BusinessDetail(Business business, List<Employee> participants, boolean canEdit,
                               boolean canViewCustomer, List<BusinessPayment> payments, Employee responsible) {
-            this(business, participants, canEdit, canViewCustomer, payments, responsible, null);
+            this(business, participants, canEdit, canViewCustomer, payments, responsible, null, null);
         }
     }
     public record BusinessPayment(RevenueStatus status, BigDecimal amount) {}
@@ -435,7 +435,7 @@ public final class CrmData {
     public record OnboardingResult(String userId, String name, String phone, String department, String role,
                                    String contractId, String temporaryPassword) {}
 
-    public record OffboardInput(@Size(max = 30) String successorUserId, boolean archiveActiveContracts) {}
+    public record OffboardInput(@Size(max = 30) String successorUserId, boolean archiveActiveContracts, boolean temporary, LocalDate departedOn) {}
 
     public record MemberMetricItem(String customerId, CustomerType customerType, String department,
                                    CustomerTier customerTier, String membershipTier, LocalDate endsOn,

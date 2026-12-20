@@ -85,6 +85,7 @@ public class CrmOperationsService {
                 :itemScope = 'ALL'
                 OR (:itemScope = 'DEPARTMENT' AND b.department = :dept AND :dept <> '' AND :dept <> '待分配')
                 OR COALESCE(b.recorded_by, b.owner_id) = :actor
+                OR EXISTS (SELECT 1 FROM crm_item_successors r WHERE r.business_id=b.id AND r.user_id=:actor)
                 OR EXISTS (SELECT 1 FROM crm_participants p WHERE p.business_id = b.id AND p.user_id = :actor)
                 OR (b.customer_id IS NOT NULL AND """ + " " + CUSTOMER_SCOPE_FOR_BUSINESS + ")" + """
             ))
@@ -1258,14 +1259,18 @@ public class CrmOperationsService {
                 toLocalDateTime(rs.getTimestamp("ordered_at"))
         )).optional().orElse(null);
 
+        Employee successor = db.sql("""
+                SELECT u.id,u.name,u.department FROM crm_item_successors r JOIN users u ON r.user_id=u.id
+                WHERE r.business_id=?
+                """).param(id).query(Employee.class).optional().orElse(null);
         boolean canEdit = business.kind() == BusinessKind.MALL_ORDER
                 ? (actor.hasPermission(Permission.MALL_ORDER_VIEW) && (canViewCustomer || actor.managementWrite()))
                 : (actor.hasPermission(Permission.SERVICE_ITEM_MANAGE) && (actor.managementWrite()
                     || canViewCustomer
-                    || actor.id().equals(recorderId)
+                    || actor.id().equals(recorderId) || (successor != null && actor.id().equals(successor.id()))
                     || (serviceItemScope(actor).equals("DEPARTMENT") && Objects.equals(actor.department(), business.department()))));
 
-        return new BusinessDetail(business, participants(id), canEdit, canViewCustomer, payments, responsible, storeOrder);
+        return new BusinessDetail(business, participants(id), canEdit, canViewCustomer, payments, responsible, storeOrder, successor);
     }
 
     public BusinessDetail serviceItemDetail(Actor actor, String id) {
@@ -1370,12 +1375,12 @@ public class CrmOperationsService {
             lockAccessibleCustomer(actor, customerId);
         }
 
-        String recorder = emptyToNull(input.recordedBy());
-        if (recorder == null) recorder = emptyToNull(input.ownerId());
-        if (recorder == null) recorder = existing != null ? existing.business().recordedBy() : actor.id();
-        if (recorder == null) recorder = actor.id();
-
-        validatePeople(actor, existing, recorder, input.participants());
+        // Disregard legacy owner fields. An editor never takes credit for a previous entry.
+        String recorder = existing == null ? actor.id() : existing.business().recordedBy();
+        if (recorder == null && existing != null) recorder = existing.business().ownerId();
+        Set<String> collaborators = new LinkedHashSet<>(input.participants());
+        if (recorder != null) collaborators.remove(recorder);
+        validateParticipantsOnly(actor, existing, collaborators);
 
         String dept = resolveItemDepartment(actor, existing, customerId, input.department());
 
@@ -1391,7 +1396,7 @@ public class CrmOperationsService {
                     .params(customerId, input.kind().name(), input.title().strip(), input.businessDate(), input.status().name(),
                             recorder, dept, recorder, text(input.notes()), id).update();
         }
-        saveParticipants(id, input.participants());
+        saveParticipants(id, collaborators);
         return id;
     }
 
@@ -1558,7 +1563,8 @@ public class CrmOperationsService {
     private List<Employee> participants(String businessId) {
         return db.sql("""
                 SELECT u.id, u.name, u.department FROM crm_participants p JOIN users u ON u.id=p.user_id
-                WHERE p.business_id=? ORDER BY u.department, u.name, u.id
+                JOIN crm_business b ON b.id=p.business_id
+                WHERE p.business_id=? AND (b.kind='MALL_ORDER' OR COALESCE(b.recorded_by,b.owner_id,'')<>p.user_id) ORDER BY u.department, u.name, u.id
                 """).param(businessId).query(Employee.class).list();
     }
 

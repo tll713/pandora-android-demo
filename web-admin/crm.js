@@ -23,7 +23,7 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
   };
   const contractStatuses = {
     VALID: '有效', INDEFINITE: '长期有效', EXPIRING: '30 天内到期',
-    EXPIRED: '已到期', MISSING: '待补录合同'
+    PENDING: '待生效', EXPIRED: '已到期', MISSING: '待补录合同'
   };
   const customerTypes = { PERSON: '个人', COMPANY: '企业' };
   const customerTiers = { NORMAL: '普通客户', VIP: '重要 VIP', CONFIDENTIAL: '机密核心' };
@@ -45,7 +45,7 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
   const syncStatuses = { SUCCEEDED: '成功', FAILED: '失败', RUNNING: '同步中' };
 
   const pages = {
-    staff: ['人事与账号', 'HR & ACCOUNTS', '一站式入职建号（含合同与 PDF）、员工档案、动态权限配置与一键权限移交'],
+    staff: ['人事与账号', 'HR & ACCOUNTS', '一站式入职建号（含合同与 PDF）、员工档案、动态授权与离职办理'],
     customers: ['客户档案', 'CUSTOMERS', '查看客户类型、负责部门与授权状态；创始人与授权人可看脱敏活动与返还概览'],
     serviceItems: ['事项登记', 'SERVICE ITEMS', '线下服务与活动事项开展概览与脱敏台账（编号 SX-）'],
     mallOrders: ['商城订单', 'MALL ORDERS', '独立承接线上商城导入与同步订单的脱敏明细与物流状态'],
@@ -176,7 +176,7 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
       return '<p class="section-note">当前账号为股东只读视图，仅可查看全公司脱敏汇总统计，不可执行新增、修改、删除或附件下载操作。</p>';
     }
     if (state.user?.role === 'DEPT_MANAGER' && !isMgmtRead() && !canOnboard() && state.page === 'staff') {
-      return '<p class="section-note">当前为部门主管视角：可查看本部门成员并在自身权限范围内动态分配权限或发起本部门权限移交。</p>';
+      return '<p class="section-note">当前为部门主管视角：可查看本部门成员并在自身权限范围内动态分配权限。</p>';
     }
     return '';
   }
@@ -355,6 +355,7 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
     if (s.missingContractPdf) return tag(contractStatuses[s.contractStatus] || '有效', 'amber') + ' ' + tag('缺扫描件', 'red');
     if (s.contractStatus === 'INDEFINITE') return tag('长期有效', 'green');
     if (s.contractStatus === 'EXPIRING') return tag('30 天内到期', 'amber');
+    if (s.contractStatus === 'PENDING') return tag('待生效', 'amber');
     if (s.contractStatus === 'EXPIRED') return tag('已到期', 'red');
     return tag('有效', 'green');
   }
@@ -373,10 +374,9 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
       (!f.enabled || (s.enabled !== false) === (f.enabled === 'yes'))
     );
     const canExportStaff = isMgmtRead() || canOnboard();
-    const handoverBtn = canManagePerms() ? action('crm-handover', '', '一键权限移交 (A → B)', 'btn') : '';
 
     return readOnlyNotice() +
-      '<div class="crm-page-actions">' + handoverBtn +
+      '<div class="crm-page-actions">' +
       (canExportStaff ? '<form class="toolbar" id="crm-staff-export-range" style="flex:1;margin:0">' +
         input('from', '开始日期', range.from, 'type="date"') +
         input('to', '结束日期', range.to, 'type="date"') +
@@ -397,9 +397,8 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
         const actions = [
           links('crm-staff', s.id, '档案与合同'),
           canPermTarget ? links('crm-perms', s.id, '权限设置') : '',
-          canPermTarget && s.enabled ? links('crm-handover', s.id, '移交') : '',
           canEditTarget ? links('crm-edit-member', s.id, '编辑') : '',
-          canEditTarget && s.enabled ? links('crm-offboard', s.id, '停用交接', 'row-link danger') : '',
+          canEditTarget && s.enabled ? links('crm-suspend', s.id, '临时停用') + links('crm-offboard', s.id, '办理离职', 'row-link danger') : '',
           isMgmtWrite() && !protectedUser ? links('reset-password', s.id, '重置密码') : ''
         ].filter(Boolean).join('');
 
@@ -469,7 +468,7 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
 
   function periodStatus(m, inactiveLabel) {
     if (!m.active) return inactiveLabel;
-    if (m.indefinite) return '长期有效';
+    if (m.indefinite) return today() < m.startsOn ? '尚未生效' : '长期有效';
     const day = today();
     if (day < m.startsOn) return '尚未生效';
     if (m.endsOn && day > m.endsOn) return '已到期';
@@ -596,7 +595,7 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
         : '<span class="cell-sub">只读</span>';
       const periodText = esc(c.startsOn) + ' 至 ' + (c.indefinite ? '长期有效（无固定期限）' : esc(c.endsOn || '—'));
       return cell(tag(contractTypeLabels[c.contractType] || '劳动合同', '') + ' ' + esc(c.title) + (c.renewedFromId ? ' <span class="cell-sub">（续签）</span>' : '') + attLinks) +
-        cell(periodText) + cell(periodStatus(c, '已归档')) + cell(actionsHtml);
+        cell(periodText) + cell(periodStatus(c, c.renewedFromId && !c.fileName ? '续签草稿' : '已归档')) + cell(actionsHtml);
     });
     const permText = (permissions || []).length
       ? (permissions || []).map(g => (permLabels[g.permission] || g.permission) + '（' + (scopeLabels[g.dataScope] || g.dataScope) + '）').join('、')
@@ -633,7 +632,7 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
     const basePath = staffPath(staffId) + '/contracts';
     const targetPath = renew ? recordPath(basePath, id) + '/renew' : id ? recordPath(basePath, id) : basePath;
     const method = renew ? 'POST' : id ? 'PUT' : 'POST';
-    const defaultStart = renew && existing?.endsOn ? existing.endsOn : (existing?.startsOn || today());
+    const defaultStart = renew && existing?.endsOn ? new Date(Date.parse(existing.endsOn) + 86400000).toISOString().slice(0,10) : (existing?.startsOn || today());
     const isIndefinite = renew ? false : Boolean(existing?.indefinite);
     form(renew ? '续签合同' : existing ? '编辑合同' : '登记合同',
       select('contractType', '合同/协议类型', enumOptions(contractTypeLabels, existing?.contractType || 'LABOR'), 'required') +
@@ -642,15 +641,19 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
       input('endsOn', '结束日期', renew ? '' : (existing?.endsOn || ''), 'type="date" ' + (isIndefinite ? 'disabled' : 'required')) +
       checkbox('indefinite', '无固定期限 / 长期有效（不触发到期提醒）', isIndefinite) +
       checkbox('active', '有效合同（参与到期提醒）', renew ? true : (existing?.active ?? true)) +
-      (renew ? '<p class="form-hint full">续签保存后将自动把原合同标记为已归档，并关联至新合同。</p>' : ''),
-      targetPath, method, renew ? '合同已续签并归档原合同' : '合同已保存',
+      (renew ? '<p class="form-hint full">正式续签须上传已签 PDF，新合同生效前保留原合同。取消勾选有效合同可暂存草稿。</p><label class="full">续签文件<input type="file" name="file" accept="application/pdf"></label>' : ''),
+      targetPath, method, renew ? '已保存续签资料' : '合同已保存',
       () => run(() => staffDetail(staffId)),
-      (_, data) => ({
-        ...data,
-        indefinite: data.indefinite === 'on',
-        endsOn: data.indefinite === 'on' ? null : (data.endsOn || null),
-        active: data.active === 'on'
-      }));
+      (_, data) => {
+        const {file, ...values} = data;
+        const payload = {...values, indefinite: data.indefinite === 'on',
+          endsOn: data.indefinite === 'on' ? null : (data.endsOn || null), active: data.active === 'on'};
+        if (!renew) return payload;
+        const fd = new FormData();
+        fd.append('payload', new Blob([JSON.stringify(payload)], {type:'application/json'}));
+        if (file?.size) fd.append('file',file);
+        return fd;
+      });
   }
 
   function toggleIndefiniteInput(formEl) {
@@ -696,7 +699,7 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
     ).join('');
 
     openDialog('办理入职建号（含合同与 PDF）',
-      '<form id="crm-onboard-form"><div class="form-grid">' +
+      '<form id="crm-onboard-form"><div class="form-grid"><label class="full">先导入已签合同 PDF（最多 8 MB）<input type="file" name="contractFile" accept="application/pdf,.pdf" required></label><p class="form-hint full" data-preview role="status">上传后自动填写合同中的员工资料。请核对识别结果，补充缺项。</p></div><fieldset disabled hidden class="contract-fields"><div class="form-grid">' +
       '<div class="onboarding-section">1. 基本身份信息（均必填）</div>' +
       input('name', '姓名', '', 'required maxlength="30" placeholder="请输入真实姓名"') +
       input('phone', '手机号', '', 'type="tel" required maxlength="24" placeholder="用于登录"') +
@@ -707,20 +710,19 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
       depts.map(d => '<option value="' + esc(d) + '">').join('') + '</datalist></label>' +
       select('role', '组织身份', enumOptions(roleOpts, 'EMPLOYEE'), 'required') +
       input('positionName', '岗位名称', '', 'required maxlength="100" placeholder="如：客户运营专员"') +
-      input('hiredOn', '入职日期', today(), 'type="date" required') +
+      input('hiredOn', '入职日期', '', 'type="date" required') +
       select('directReviewerId', '直属审核人（选填）', option('', '自动判断', ''), '') +
       notes('duties', '工作职责（选填）', '', 1000) +
       '<div class="onboarding-section">3. 首份合同与已签 PDF（先签合同后建号）</div>' +
       select('contractType', '合同/协议类型', enumOptions(contractTypeLabels, 'LABOR'), 'required') +
       input('contractTitle', '合同名称', '', 'required maxlength="150" placeholder="如：劳动合同（2026 年度）"') +
-      input('startsOn', '合同开始日期', today(), 'type="date" required') +
+      input('startsOn', '合同开始日期', '', 'type="date" required') +
       input('endsOn', '合同结束日期', '', 'type="date" required') +
       checkbox('indefinite', '无固定期限 / 长期有效', false) +
-      '<label class="full">已签合同 PDF 扫描件（必填，≤ 8 MB）<input type="file" name="contractFile" accept="application/pdf,.pdf" required></label>' +
       '<div class="onboarding-section">4. 初始工作权限配置（可选，入职后可随时调整）</div>' +
       (tplBtns ? '<div class="full"><div class="perm-templates">' + tplBtns + '</div></div>' : '') +
       '<div class="full perm-matrix">' + permRowsHtml + '</div>' +
-      '</div>' + formActions('确认入职建号') + '</form>',
+      '</div></fieldset>' + formActions('确认入职建号') + '</form>',
       'HR ONBOARDING', {
         submit: async formEl => {
           const fd = new FormData(formEl);
@@ -760,6 +762,46 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
 
     const formEl = document.getElementById('crm-onboard-form');
     if (formEl) {
+      const file = formEl.elements.contractFile;
+      const details = formEl.querySelector('fieldset');
+      const hint = formEl.querySelector('[data-preview]');
+      const submit = formEl.querySelector('[type=submit]');
+      submit.disabled = true;
+      let request = 0;
+      file.addEventListener('change', async () => {
+        const seq = ++request;
+        const pdf = file.files[0];
+        submit.disabled = details.hidden = details.disabled = true;
+        if (!pdf || pdf.size > 8388608 || !/\.pdf$/i.test(pdf.name)) {
+          hint.textContent = '请选择不超过 8 MB 的 PDF';
+          return;
+        }
+        hint.textContent = '正在本地识别合同，请稍候…';
+        const body = new FormData();
+        body.append('contractFile', pdf);
+        try {
+          const data = await api('/hr/onboarding/preview', { method: 'POST', body });
+          if (seq !== request || !formEl.isConnected) return;
+          for (const field of details.elements) {
+            if (field.type === 'checkbox') field.checked = false;
+            else if (field.tagName === 'SELECT') field.selectedIndex = 0;
+            else if (field.name) field.value = '';
+          }
+          formEl.elements.role.value = 'EMPLOYEE';
+          for (const key of ['name','phone','gender','idNumber','department','positionName','duties','hiredOn','startsOn','endsOn','contractType','contractTitle']) {
+            if (data[key]) formEl.elements[key].value = data[key];
+          }
+          formEl.elements.indefinite.checked = data.indefinite === 'true';
+          toggleIndefiniteInput(formEl);
+          updateOnboardReviewers(formEl);
+          submit.disabled = details.hidden = details.disabled = false;
+          hint.textContent = Object.keys(data).length
+            ? '已自动填写 ' + Object.keys(data).length + ' 项。请核对身份、日期及岗位，再选择组织身份与权限。'
+            : '未识别出明确字段，请换用清晰的合同，或对照原件补充资料。';
+        } catch (err) {
+          if (seq === request) hint.textContent = err.message + '，请重新选择文件。';
+        }
+      });
       updateOnboardReviewers(formEl);
       formEl.querySelectorAll('[data-tpl]').forEach(btn => {
         btn.addEventListener('click', () => {
@@ -829,31 +871,38 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
     }
   }
 
-  function offboardForm(id) {
+  async function offboardForm(id, temporary = false) {
     const u = (state.data.staff || []).find(x => x.id === id);
     if (!u) return;
-    const canTransfer = canManagePerms() && (isMgmtWrite() ||
-      (['EMPLOYEE', 'TEAM_LEAD'].includes(u.role) && u.department === state.user.department));
+    const canTransfer = isMgmtWrite() && !temporary;
+    const url = recordPath('/hr/users', id) + '/offboard';
+    if (temporary) {
+      return confirmAction('临时停用 ' + u.name + '？', '立即退出登录并收回授权。合同、任务和事项保留，恢复账号后需重新授权。',
+        () => mutate(() => api(url,{method:'POST',body:{temporary:true}}),'账号已临时停用'),true);
+    }
+    const list = await api(url);
     const successors = (state.data.staff || []).filter(x => x.id !== id && x.enabled &&
       !['ADMIN', 'FOUNDER', 'SHAREHOLDER'].includes(x.role) &&
       (isMgmtWrite() || (x.department === u.department && ['EMPLOYEE', 'TEAM_LEAD'].includes(x.role))));
-    openDialog('停用成员并交接权限',
+    openDialog('办理离职',
       '<form id="crm-offboard-form">' +
-      detailGrid([['停用成员', u.name], ['所属部门', u.department], ['当前权限数', (u.permissions || []).length + ' 项'], ['授权客户数', u.customerGrantCount + ' 位']]) +
+      detailGrid([['离职成员', u.name], ['未完成任务', list.tasks + ' 项'], ['待办事项', list.items + ' 项'], ['待审申请', list.pending + ' 项'], ['未归档合同', list.contracts + ' 份'], ['所属部门', u.department], ['当前权限数', (u.permissions || []).length + ' 项'], ['授权客户数', u.customerGrantCount + ' 位']]) +
       '<div class="form-grid">' +
-      (canTransfer ? select('successorUserId', '权限与客户接任人（可选）', option('', '不移交，仅自动收回权限', '') +
+      input('departedOn','离职日期',today(),'type="date" required max="' + today() + '"') +
+      '<p class="form-hint full">立即生效。选择接任人将一并交接未完成任务、进行中和待开展事项、可移交权限及客户。待审申请请联系发起人撤回重提。未选接任人时请先人工确认工作安排。</p>' +
+      (canTransfer ? select('successorUserId', '工作接任人（可选）', option('', '不移交，仅自动收回权限', '') +
         successors.map(s => option(s.id, s.name + ' · ' + s.department, '')).join(''))
         : '<p class="form-hint full">本次仅停用并收回权限。如需交接，请先联系有授权资格的负责人。</p>') +
       checkbox('archiveActiveContracts', '同步归档该成员当前生效中的合同', true) +
       '<p class="form-hint full">停用后该成员账号及 App 授权立即失效；若其为部门主管，其转授给下属的权限也会级联失效，客户保留在原部门池。</p>' +
-      '</div>' + formActions('确认停用并交接') + '</form>',
+      '</div>' + formActions('确认办理离职') + '</form>',
       'OFFBOARD', {
         submit: async formEl => {
           const fd = new FormData(formEl);
           return mutate(() => api(recordPath('/hr/users', id) + '/offboard', {
             method: 'POST',
-            body: { successorUserId: fd.get('successorUserId') || null, archiveActiveContracts: fd.get('archiveActiveContracts') === 'on' }
-          }), '成员已停用并完成权限交接');
+            body: { departedOn: fd.get('departedOn'), successorUserId: fd.get('successorUserId') || null, archiveActiveContracts: fd.get('archiveActiveContracts') === 'on' }
+          }), '离职办理完成');
         }
       });
   }
@@ -999,42 +1048,6 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
       });
   }
 
-  async function handoverForm(preselectFrom = '') {
-    const meta = await api('/crm/permissions/meta');
-    const candidates = meta.manageableUsers || [];
-    if (candidates.length < 2) return toast('当前可管辖在用成员不足两人，无法移交', true);
-    const opts = candidates.filter(u => {
-      const member = state.data.staff?.find(s => s.id === u.id);
-      return !['ADMIN', 'FOUNDER', 'SHAREHOLDER'].includes(member?.role);
-    }).map(u => option(u.id, u.name + ' · ' + u.department, '')).join('');
-    openDialog('一键权限移交（A → B）',
-      '<form id="crm-handover-form"><div class="form-grid">' +
-      select('fromUserId', '原经办人 (A)', option('', '请选择原经办人', preselectFrom) +
-        candidates.map(u => option(u.id, u.name + ' · ' + u.department, preselectFrom)).join(''), 'required') +
-      select('toUserId', '接任人 (B)', option('', '请选择接任人', '') + opts, 'required') +
-      checkbox('transferAll', '全量移交 A 的可管辖权限与指定客户授权（原子收回 A 并授予 B）', true) +
-      '<div class="full perm-matrix">' + (meta.assignablePermissions || []).map(p =>
-        checkbox('hperm_' + p, esc(permLabels[p] || p) + '（仅未勾全量时生效）', false)
-      ).join('') + '</div>' +
-      '<p class="form-hint full">移交后 B 立即接手权限，A 即刻失去对应权限；历史事项中的经办留痕保留 A 的姓名。</p>' +
-      '</div>' + formActions('确认移交') + '</form>',
-      'HANDOVER', {
-        submit: async formEl => {
-          const fd = new FormData(formEl);
-          const fromUserId = fd.get('fromUserId'), toUserId = fd.get('toUserId');
-          if (!fromUserId || !toUserId || fromUserId === toUserId) {
-            return showFormError(new Error('请选择两位不同的成员进行移交'));
-          }
-          const transferAll = fd.get('transferAll') === 'on';
-          const permissions = transferAll ? [] : (meta.assignablePermissions || []).filter(p => fd.get('hperm_' + p) === 'on');
-          return mutate(() => api('/crm/permissions/handover', {
-            method: 'POST',
-            body: { fromUserId, toUserId, permissions, customerIds: [], transferAll }
-          }), '已完成权限移交');
-        }
-      });
-  }
-
   function saveBlob(blob, name) {
     const url = URL.createObjectURL(blob), a = document.createElement('a');
     a.href = url; a.download = name; a.click();
@@ -1105,10 +1118,10 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
   const handlers = {
     'crm-onboard': () => onboardForm(),
     'crm-edit-member': id => memberEditForm(id),
+    'crm-suspend': id => offboardForm(id,true),
     'crm-offboard': id => offboardForm(id),
     'crm-perms': id => permissionsForm(id),
     'crm-customer-grants': id => customerGrantsForm(id),
-    'crm-handover': id => handoverForm(id),
     'crm-new-revenue': () => revenueForm(),
     'crm-edit-revenue': revenueForm,
     'crm-refund': refundForm,

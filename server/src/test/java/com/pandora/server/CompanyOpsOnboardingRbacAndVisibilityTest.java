@@ -69,6 +69,16 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class CompanyOpsOnboardingRbacAndVisibilityTest {
 
+    @Test
+    void eventNotesBelongToReaderOnly() throws Exception {
+        db.sql("INSERT INTO highlights(id,kind,audience,position,title,content,enabled) VALUES('co-event','company','',9,'event','original',TRUE)").update();
+        String path = "/api/events/co-event/my-note";
+        req("PUT", path, "co-sub-a", Map.of("content","仅本人可见")).andExpect(status().isOk());
+        req("GET", path, "co-admin", null).andExpect(jsonPath("$.content").value(""));
+        req("GET", path, "co-sub-a", null).andExpect(jsonPath("$.content").value("仅本人可见"));
+        req("PUT", path, "co-sub-a", Map.of("content","")).andExpect(jsonPath("$.content").value(""));
+    }
+
     static final Path tempStorageDir;
     static {
         try {
@@ -337,6 +347,14 @@ class CompanyOpsOnboardingRbacAndVisibilityTest {
         String custId = id("POST", APP + "/customers", "co-admin", Map.of(
                 "name", "交接测试客户", "type", "PERSON", "department", "市场一部", "grantedUserIds", List.of(leavingId)));
 
+        req("GET", "/api/hr/users/" + leavingId + "/offboard", "co-admin", null)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.contracts").value(1));
+        db.sql("INSERT INTO crm_business(id,kind,title,business_date,status,owner_id,recorded_by,notes) VALUES('exit-work','OTHER','交接',CURRENT_DATE,'PLANNED',?,?,'')")
+                .params(leavingId, leavingId).update();
+        db.sql("INSERT INTO crm_permission_grants(user_id,permission,data_scope,granted_by,grant_source) SELECT ?, 'SERVICE_ITEM_MANAGE','ASSIGNED','co-admin','GLOBAL' WHERE NOT EXISTS (SELECT 1 FROM crm_permission_grants WHERE user_id=? AND permission='SERVICE_ITEM_MANAGE')")
+                .params(leavingId,leavingId).update();
+        db.sql("INSERT INTO tasks(id,title,priority,due_at,status,creator_id,revision,deleted) VALUES('exit-task','交接','MEDIUM',CURRENT_TIMESTAMP,'TODO','co-admin',1,FALSE)").update();
+        db.sql("INSERT INTO task_owners(task_id,user_id) VALUES('exit-task',?)").param(leavingId).update();
         // Offboard leavingId with handover to co-sub-a + archiveActiveContracts=true
         req("POST", "/api/hr/users/" + leavingId + "/offboard", "co-admin",
                 Map.of("successorUserId", "co-sub-a", "archiveActiveContracts", true))
@@ -344,6 +362,9 @@ class CompanyOpsOnboardingRbacAndVisibilityTest {
                 .andExpect(jsonPath("$.transferredPermissions").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)))
                 .andExpect(jsonPath("$.transferredCustomers").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)));
 
+        assertEquals("co-sub-a",db.sql("SELECT user_id FROM crm_item_successors WHERE business_id='exit-work'").query(String.class).single());
+        assertEquals(leavingId,db.sql("SELECT recorded_by FROM crm_business WHERE id='exit-work'").query(String.class).single());
+        assertEquals("co-sub-a",db.sql("SELECT user_id FROM task_owners WHERE task_id='exit-task'").query(String.class).single());
         // co-sub-a now holds the transferred customer grant
         long subGrant = db.sql("SELECT COUNT(*) FROM crm_customer_grants WHERE customer_id=? AND user_id=?")
                 .params(custId, "co-sub-a").query(Long.class).single();
@@ -417,15 +438,9 @@ class CompanyOpsOnboardingRbacAndVisibilityTest {
                 .query(Long.class).single();
         assertEquals(0L, remainingDelegated);
 
-        // One-click A -> B handover via /api/crm/permissions/handover
-        grantGlobal("co-dept-b", List.of(Map.of("permission", "SERVICE_ITEM_MANAGE", "dataScope", "DEPARTMENT")));
         req("POST", "/api/crm/permissions/handover", "co-admin", Map.of(
                 "fromUserId", "co-dept-b", "toUserId", "co-partner", "transferAll", true))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.transferredPermissions").value(1));
-        req("GET", "/api/crm/access", "co-partner", null)
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.permissions[0]").value("SERVICE_ITEM_MANAGE"));
+                .andExpect(status().isBadRequest());
     }
 
     // ======================== 4. 去“业务”化拆分与 4 类来源财务记账 ========================
@@ -436,11 +451,13 @@ class CompanyOpsOnboardingRbacAndVisibilityTest {
         String itemId = id("POST", APP + "/service-items", "co-dept-a", Map.of(
                 "kind", "OTHER", "title", "无特定客户周年庆沙龙筹备",
                 "businessDate", today.toString(), "status", "PLANNED",
-                "participants", List.of("co-sub-a"), "notes", "公开筹备事项"));
+                "participants", List.of("co-sub-a","co-dept-a"), "recordedBy","co-sub-a", "notes", "公开筹备事项"));
         assertEquals(0, db.sql("SELECT COUNT(*) FROM crm_business WHERE id=? AND customer_id IS NOT NULL")
                 .param(itemId).query(Long.class).single().longValue());
         req("GET", APP + "/service-items/" + itemId, "co-dept-a", null)
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.business.recordedBy").value("co-dept-a"))
+                .andExpect(jsonPath("$.participants.length()").value(1))
                 .andExpect(jsonPath("$.business.itemNumber").value(org.hamcrest.Matchers.startsWith("SX-")))
                 .andExpect(jsonPath("$.business.customerId").isEmpty());
 

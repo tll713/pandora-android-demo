@@ -90,7 +90,7 @@ npm.cmd run build:android -- --api-base http://10.0.2.2:8080/api --allow-http
 
 正式包需加 `--release`，提供受保护的 `--keystore`、`--key-alias`、显式递增的 `--version-code`，并设置 `PANDORA_KEYSTORE_PASSWORD`（可另设 `PANDORA_KEY_PASSWORD`）。正式模式拒绝 HTTP 和默认演示签名。未指定 `--release` 的输出标为演示包。`--output` 可覆盖输出位置；同目录 `apk-build.json` 记录地址、签名模式和哈希。
 
-仓库内已有 APK 为旧演示产物，不能代表修复后源码；按实际地址重建后再安装。签名不同的 APK 不能直接覆盖安装，卸载会清除设备上的登录等本地状态。
+本机演示包见[安装与演示说明](deliverables/安装与演示说明.md)。服务器地址变化后需重新打包。签名不同的 APK 不能直接覆盖安装，卸载会清除设备上的登录等本地状态。
 
 ## 目录说明
 

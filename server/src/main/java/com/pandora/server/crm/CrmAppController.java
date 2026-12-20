@@ -330,13 +330,7 @@ public class CrmAppController {
 
     @PostMapping("/permissions/handover")
     public HandoverResult appHandover(@AuthenticationPrincipal UserDetails user, @Valid @RequestBody HandoverInput input) {
-        HandoverResult result = access.handover(actor(user), input);
-        String fromName = users.findById(input.fromUserId()).map(User::getName).orElse(input.fromUserId());
-        String toName = users.findById(input.toUserId()).map(User::getName).orElse(input.toUserId());
-        audit(user, "权限移交", fromName + " → " + toName,
-                "App 一键移交：权限 " + result.transferredPermissions() + " 项 · 客户授权 " + result.transferredCustomers() + " 个"
-                        + (result.cascadedRevocations() > 0 ? " · 级联回收 " + result.cascadedRevocations() + " 项" : ""));
-        return result;
+        throw CrmAccessService.invalid("请在 Web 人事与账号中办理离职交接");
     }
 
     // ======================== 兼容旧版 /business 路由 ========================
