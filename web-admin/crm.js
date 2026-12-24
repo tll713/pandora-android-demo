@@ -457,11 +457,22 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
   };
 
   function form(title, fields, path, method, message, onSuccess, transform = (_, data) => data) {
+    let revenueSubmission;
     openDialog(title, '<form id="crm-form"><div class="form-grid">' + fields + '</div>' + formActions('保存') + '</form>',
       'CRM', {
         submit: async formElement => {
           const data = new FormData(formElement);
-          return mutate(async () => api(path, { method, body: await transform(formElement, Object.fromEntries(data), data) }), message, onSuccess);
+          return mutate(async () => {
+            const body = await transform(formElement, Object.fromEntries(data), data);
+            if (method !== 'POST' || path !== '/crm/revenue') return api(path, { method, body });
+            const payload = JSON.stringify(body);
+            if (revenueSubmission?.payload !== payload) {
+              const bytes = crypto.getRandomValues(new Uint8Array(16));
+              const key = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+              revenueSubmission = { payload, key };
+            }
+            return api(path, { method, body, headers: { 'X-Pandora-Write-Key': revenueSubmission.key } });
+          }, message, onSuccess);
         }
       });
   }
@@ -1056,8 +1067,10 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
 
   async function exportStaffParticipation(overrideRange = null) {
     const formEl = document.getElementById('crm-staff-export-range');
-    const from = overrideRange ? (overrideRange.from || '') : (formEl?.elements?.from?.value || state.staffExportRange?.from || '');
-    const to = overrideRange ? (overrideRange.to || '') : (formEl?.elements?.to?.value || state.staffExportRange?.to || '');
+    const { from, to } = overrideRange ?? {
+      from: formEl?.elements.from.value ?? '',
+      to: formEl?.elements.to.value ?? ''
+    };
     if (from && to && from > to) throw new Error('开始日期不能晚于结束日期');
     state.staffExportRange = { from, to };
     if (formEl?.elements?.from) formEl.elements.from.value = from;
@@ -1127,7 +1140,10 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
     'crm-refund': refundForm,
     'crm-delete-revenue': deleteRevenue,
     'crm-export-revenue': async () => {
-      const { from, to } = dates();
+      const formEl = document.getElementById('crm-revenue-range');
+      if (!formEl.reportValidity()) return;
+      const { from, to } = Object.fromEntries(new FormData(formEl));
+      if (from > to) throw new Error('开始日期不能晚于结束日期');
       const blob = await api('/crm/revenue/export?' + new URLSearchParams({ from, to }), { download: true });
       saveBlob(blob, '营收台账-' + from + '_' + to + '.xlsx');
       toast('已导出营收台账 Excel');

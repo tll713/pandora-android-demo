@@ -44,9 +44,9 @@
   }
   async function api(path,options={}) {
     const token=localStorage.getItem(tokenKey);
-    const session=state.session, {download, ...request}=options;
+    const session=state.session, {download, headers:clientHeaders, ...request}=options;
     const multipart=request.body instanceof FormData;
-    const headers={...(request.body && !multipart?{'Content-Type':'application/json'}:{}),...(token?{Authorization:'Bearer '+token}:{})};
+    const headers={...clientHeaders,...(request.body && !multipart?{'Content-Type':'application/json'}:{}),...(token?{Authorization:'Bearer '+token}:{})};
     let response;
     try { response=await fetch('/api'+path,{...request,headers,body:multipart?request.body:request.body?JSON.stringify(request.body):undefined}); }
     catch { throw new Error('网络连接失败，请检查后重试'); }

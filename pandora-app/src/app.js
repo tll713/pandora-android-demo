@@ -216,9 +216,13 @@ async function startNotificationStream() {
   }
 }
 
-function calendarTaskRange() {
-  const dates = calendarDates(state.calendarMode, state.calendarDate);
-  return {from:dates[0], to:dates.at(-1), key:`${dates[0]}:${dates.at(-1)}`};
+function calendarTaskRange(mode = state.calendarMode, date = state.calendarDate, owner = '') {
+  const dates = calendarDates(mode, date);
+  return {from:dates[0], to:dates.at(-1), key:[owner, dates[0], dates.at(-1)].join(':')};
+}
+function directoryMonthOwner() {
+  return state.taskView === 'directory' && state.directoryTab === 'month' && state.db?.taskSearchApi && state.db.calendarRangeApi
+    && canSeeUser(user(), state.directoryMember) ? state.directoryMember : '';
 }
 function currentCalendarTasks() {
   const range = calendarTaskRange(), cached = state.calendarTasks.ranges[range.key];
@@ -227,9 +231,11 @@ function currentCalendarTasks() {
     && taskStartAt(task).slice(0,10) <= range.to && task.dueAt.slice(0,10) >= range.from);
 }
 async function loadCalendarTasks(force = false) {
-  if (state.route !== 'calendar' || state.taskView !== 'calendar') return;
+  if (state.route !== 'calendar') return;
+  const owner = directoryMonthOwner();
+  if (state.taskView !== 'calendar' && !owner) return;
   const token = state.token;
-  if (state.calendarMode === 'month' && state.db?.calendarMonthSummaryApi === true) {
+  if (!owner && state.calendarMode === 'month' && state.db?.calendarMonthSummaryApi === true) {
     const month = state.calendarDate.slice(0, 7);
     const cache = state.calendarMonthSummaries;
     const updatedAt = cache.months[month]?.updatedAt || 0;
@@ -251,17 +257,20 @@ async function loadCalendarTasks(force = false) {
     return;
   }
   if (state.db?.calendarRangeApi !== true) return;
-  const range = calendarTaskRange(), cache = state.calendarTasks;
+  const range = owner ? calendarTaskRange('month', state.directoryDate, owner) : calendarTaskRange();
+  const cache = state.calendarTasks;
   const snapshot = state.db.tasks;
   const updatedAt = cache.ranges[range.key]?.updatedAt || 0;
   if (cache.loading[range.key] || (!force && Date.now() - updatedAt < 30000)) return;
   cache.loading[range.key] = true;
   delete cache.errors[range.key];
   try {
-    const tasks = await api(`/calendar/tasks?from=${range.from}&to=${range.to}`);
+    const params = new URLSearchParams({from:range.from, to:range.to});
+    if (owner) params.set('owner', owner);
+    const tasks = await api('/calendar/tasks?' + params);
     if (state.token !== token || state.db.tasks !== snapshot) return;
     if (!Array.isArray(tasks)) throw new Error('日历任务数据格式无效');
-    if (state.db.calendarMonthSummaryApi) {
+    if (owner || state.db.calendarMonthSummaryApi) {
       cache.ranges[range.key] = { tasks, updatedAt: Date.now() };
     } else {
       const authorized = new Map(visibleTasks(state.db, user()).map(task => [task.id, task]));
@@ -276,45 +285,53 @@ async function loadCalendarTasks(force = false) {
   } finally {
     if (state.token === token) {
       delete cache.loading[range.key];
-      if (calendarTaskRange().key === range.key) refreshView();
+      if (state.route === 'calendar' && owner && directoryMonthOwner() === owner
+        && calendarTaskRange('month', state.directoryDate, owner).key === range.key) {
+        if (state.db.tasks !== snapshot) void loadCalendarTasks();
+        else refreshView();
+      } else if (state.route === 'calendar' && !owner && state.taskView === 'calendar'
+        && calendarTaskRange().key === range.key) refreshView();
     }
   }
 }
 
+function taskSearchActive() {
+  return state.db?.taskSearchApi && state.route === 'calendar' && (state.taskView === 'list'
+    || (state.taskView === 'directory' && state.directoryTab === 'tasks' && canSeeUser(user(), state.directoryMember)));
+}
+function taskSearchParams() {
+  const { filter, priority, query } = taskFilters();
+  const scope = state.taskView === 'directory' ? {owner:state.directoryMember} : {scope:'mine'};
+  return new URLSearchParams({...scope, status:filter || 'all', priority:priority || 'all', q:query.trim(), size:'20'});
+}
 async function loadTaskSearch(page = 1) {
-  if (!state.db?.taskSearchApi || !state.token) return;
-  const filters = taskFilters();
-  const params = new URLSearchParams({
-    scope: 'mine',
-    status: filters.filter === 'focus' ? 'all' : (filters.filter || 'all'),
-    priority: filters.priority || 'all',
-    q: filters.query.trim(),
-    page: String(page),
-    size: '20'
-  });
+  if (!state.token || !taskSearchActive()) return;
+  const params = taskSearchParams();
   const key = params.toString(), token = state.token;
-  state.taskSearch = { ...state.taskSearch, key, page, loading: true, error: '' };
+  const previous = state.taskSearch;
+  const samePage = previous.key === key && previous.page === page;
+  const search = { key, page, items:samePage ? previous.items : [], total:samePage ? previous.total : 0,
+    totalPages:samePage ? previous.totalPages : 1, loading:true, error:'' };
+  state.taskSearch = search;
+  params.set('page', page);
   refreshTaskListView();
   try {
-    const result = await api('/tasks/search?' + key);
-    if (state.token !== token || state.taskSearch.key !== key) return;
-    let items = Array.isArray(result?.items) ? result.items : [];
-    if (filters.filter === 'focus') {
-      const pinned = state.db.pins?.[user().id] || [];
-      items = items.filter(t => pinned.includes(t.id));
-    }
-    items.forEach(t => { state.taskLookup[t.id] = t; });
-    state.taskSearch = { key, page: result.page || page, items, total: result.total ?? items.length, totalPages: result.totalPages || 1, loading: false, error: '' };
+    const result = await api('/tasks/search?' + params);
+    if (state.token !== token || state.taskSearch !== search) return;
+    search.items = result.items;
+    search.items.forEach(task => { state.taskLookup[task.id] = task; });
+    search.page = result.page;
+    search.total = result.total;
+    search.totalPages = result.totalPages;
   } catch (error) {
-    if (state.token === token && state.taskSearch.key === key) {
-      state.taskSearch = { ...state.taskSearch, loading: false, error: error.message || '任务加载失败' };
-    }
+    search.error = error.message || '任务加载失败';
   } finally {
-    if (state.token === token) refreshTaskListView();
+    search.loading = false;
+    if (state.token === token && state.taskSearch === search) refreshTaskListView();
   }
 }
 function refreshTaskListView() {
-  if (state.route !== 'calendar' || state.taskView !== 'list') return;
+  if (!taskSearchActive()) return;
   const panel = root.querySelector('.company-panel');
   if (!panel) return render(true);
   const queryEl = root.querySelector('[data-task-query]');
@@ -478,6 +495,7 @@ async function refreshAfterWrite(message, update) {
     if (state.token !== token) return;
     await loadCalendarTasks(true);
     if (state.token === token) update();
+    if (taskSearchActive()) void loadTaskSearch(state.taskSearch.page);
     if (state.route === 'logs' && state.db?.logSearchApi) void searchLogs();
   } catch {
     if (state.token === token) notify(`${message}，列表暂未刷新`, true, () => refreshAfterWrite(message, update), '重试刷新');
@@ -880,16 +898,18 @@ function setTaskFilters(values) {
 }
 function taskListView(tasks) {
   const filters = taskFilters(), pinned = state.db.pins?.[user().id] || [];
-  const isDirectoryTasks = Array.isArray(tasks);
-  const useServerSearch = !isDirectoryTasks && state.db?.taskSearchApi === true;
+  const useServerSearch = taskSearchActive();
   let filtered, totalCount, pagerHtml = '', statusHint = '';
+  let loading = false, failed = false;
   if (useServerSearch) {
-    const search = state.taskSearch;
-    filtered = search.items || [];
-    totalCount = search.total ?? filtered.length;
-    if (search.loading && !filtered.length) statusHint = '<p class="panel-note" role="status">正在加载任务…</p>';
-    else if (search.error) statusHint = `<p class="panel-note" role="alert">${esc(search.error)} ${button('重试', 'task-search-retry', '', 'text-button')}</p>`;
-    if (search.totalPages > 1) {
+    const search = state.taskSearch.key === taskSearchParams().toString() ? state.taskSearch : null;
+    filtered = search?.items || [];
+    totalCount = search?.total ?? filtered.length;
+    loading = !search || search.loading;
+    failed = Boolean(search?.error);
+    if (loading && !filtered.length) statusHint = '<p class="panel-note" role="status">正在加载任务…</p>';
+    else if (failed) statusHint = `<p class="panel-note" role="alert">${esc(search.error)} ${button('重试', 'task-search-retry', '', 'text-button')}</p>`;
+    if (search?.totalPages > 1) {
       pagerHtml = `<div class="crm-pager-bar"><span class="crm-pager-info">第 ${search.page} / ${search.totalPages} 页 · 共 ${totalCount} 项</span><div class="crm-pager-btns">${button('上一页', 'task-page-prev', '', 'soft-button')}${button('下一页', 'task-page-next', '', 'soft-button')}</div></div>`;
     }
   } else {
@@ -904,7 +924,7 @@ function taskListView(tasks) {
   const statusFilters = `<div class="segmented task-status-filters" role="group" aria-label="任务状态">${[['all', '全部'], ['unfinished', '未完成'], ['focus', '个人重点'], ...Object.entries(STATUS)].map(([id, label]) => `<button class="segment ${filters.filter === id ? 'is-active' : ''}" aria-pressed="${filters.filter === id}" data-filter="${id}">${label}</button>`).join('')}</div>`;
   const searchForm = `<form class="task-search" data-form="task-filter" role="search"><label class="search-field"><span aria-hidden="true">⌕</span><input type="search" name="query" data-task-query value="${esc(filters.query)}" placeholder="任务、说明或负责人" aria-label="搜索任务" autocomplete="off"></label><select name="priority" data-task-select aria-label="筛选优先级"><option value="">全部优先级</option>${Object.entries(PRIORITY).map(([value, label]) => `<option value="${value}" ${filters.priority === value ? 'selected' : ''}>${label}</option>`).join('')}</select>${active ? button('重置', 'clear-task-search', '', 'text-button task-reset') : ''}</form>`;
   const table = taskTable(filtered);
-  return `<div class="task-filter-bar"><div class="task-filter-head">${statusFilters}<span class="filter-count" role="status" title="共 ${totalCount} 项任务">${totalCount}</span></div>${searchForm}</div>` + statusHint + (filtered.length ? table + pagerHtml + '<p class="task-live-empty" hidden>没有匹配的任务，换个关键词试试</p>' : (useServerSearch && state.taskSearch.loading ? '' : empty('当前筛选没有任务')));
+  return `<div class="task-filter-bar"><div class="task-filter-head">${statusFilters}<span class="filter-count" role="status" title="共 ${totalCount} 项任务">${totalCount}</span></div>${searchForm}</div>` + statusHint + (filtered.length ? table + pagerHtml + '<p class="task-live-empty" hidden>没有匹配的任务，换个关键词试试</p>' : (loading || failed ? '' : empty('当前筛选没有任务')));
 }
 
 function taskTable(tasks) {
@@ -1190,7 +1210,8 @@ function directoryPage() {
     }).join('');
     return `<div class="company-panel directory-page">${top}<form class="directory-search" data-form="directory-search" role="search"><label class="search-field"><span aria-hidden="true">⌕</span><input type="search" name="query" data-directory-query aria-label="搜索通讯录" placeholder="搜索姓名、部门、岗位或手机号" value="${esc(state.directoryQuery)}"></label><button class="soft-button" type="submit">搜索</button></form><section class="directory-tree" aria-label="公司组织结构"><header><span class="directory-company-mark">P</span><div><h2>公司成员</h2><p>按部门与岗位查看</p></div><span>${filtered.length} 人</span></header>${tree || empty('没有匹配的成员')}</section></div>`;
   }
-  const tasks = visibleTasks(state.db,user()).filter(t => t.owners.includes(member.id));
+  const remoteTasks = state.directoryTab === 'month' ? Boolean(directoryMonthOwner()) : taskSearchActive();
+  const tasks = remoteTasks ? null : visibleTasks(state.db,user()).filter(t => t.owners.includes(member.id));
   const result = state.directoryTab === 'logs' ? currentLogSearch() : null;
   const logs = state.db.logSearchApi ? result?.items || [] : visibleLogs(state.db,user()).filter(l => l.author === member.id).sort((a,b) => b.date.localeCompare(a.date));
   const canTasks = canSeeUser(user(),member.id);
@@ -1204,27 +1225,42 @@ function directoryPage() {
   }
   else if (!canTasks) content = empty('该成员任务不在你的查看范围内');
   else if (state.directoryTab === 'month') content = directoryMonth(tasks);
-  else content = `<div class="directory-task-summary"><b>任务清单</b><span>${tasks.length} 项 · ${tasks.filter(t => t.status !== 'done').length} 项未完成</span></div>${taskListView(tasks)}`;
+  else content = (tasks ? `<div class="directory-task-summary"><b>任务清单</b><span>${tasks.length} 项 · ${tasks.filter(t => t.status !== 'done').length} 项未完成</span></div>` : '') + taskListView(tasks);
   return `<div class="company-panel directory-page">${top}${button('‹ 返回通讯录','directory-back','','text-button directory-back')}<section class="directory-profile">${avatar(member,`avatar avatar--${esc(member.color || 'green')}`)}<div><h2>${esc(member.name)}</h2><p>${esc(member.department || '未设置部门')} · ${esc(member.roleName || member.role)}</p><span>手机号 · ${esc(member.phone || '未填写')}</span></div></section>${tabs}${content}</div>`;
 }
 
 function directoryMonth(tasks) {
   const date = state.directoryDate;
   const dates = calendarDates('month',date);
+  let status = '';
+  if (tasks === null) {
+    const owner = directoryMonthOwner();
+    const range = calendarTaskRange('month', date, owner);
+    const cache = state.calendarTasks;
+    tasks = cache.ranges[range.key]?.tasks || [];
+    const error = cache.errors[range.key];
+    if (error) status = `<p class="panel-note" role="alert">${esc(error)} ${button('重试','directory-month-retry','','text-button')}</p>`;
+    else if (!cache.ranges[range.key]) status = '<p class="panel-note" role="status">正在加载任务…</p>';
+  }
   const list = tasks.filter(t => taskOccursOn(t,date));
-  return `<section class="directory-month ios-calendar ios-calendar--month zoom-2"><header class="directory-month-head"><button class="directory-month-select" data-action="directory-jump" aria-label="选择任务日期"><b>${date.slice(0,4)} 年 ${Number(date.slice(5,7))} 月</b><small>选择日期</small></button><button class="directory-today" data-action="directory-today" title="回到今天，查看当天任务" aria-label="回到今天，查看当天任务"><span>回到今天</span><small>${shortDate(dateKey())}</small></button></header><section class="calendar-panel calendar-panel--month"><div class="calendar-week">${['日','一','二','三','四','五','六'].map(w => `<span>${w}</span>`).join('')}</div><div class="calendar-grid">${calendarMonthRows(tasks,dates,date,true)}</div></section><section class="directory-day-tasks"><h3>${shortDate(date)} · ${list.length} 项任务</h3>${list.map(taskCard).join('') || '<p class="panel-note">当天没有任务安排</p>'}</section></section>`;
+  return `<section class="directory-month ios-calendar ios-calendar--month zoom-2"><header class="directory-month-head"><button class="directory-month-select" data-action="directory-jump" aria-label="选择任务日期"><b>${date.slice(0,4)} 年 ${Number(date.slice(5,7))} 月</b><small>选择日期</small></button><button class="directory-today" data-action="directory-today" title="回到今天，查看当天任务" aria-label="回到今天，查看当天任务"><span>回到今天</span><small>${shortDate(dateKey())}</small></button></header><section class="calendar-panel calendar-panel--month"><div class="calendar-week">${['日','一','二','三','四','五','六'].map(w => `<span>${w}</span>`).join('')}</div><div class="calendar-grid">${calendarMonthRows(tasks,dates,date,true)}</div></section>${status || `<section class="directory-day-tasks"><h3>${shortDate(date)} · ${list.length} 项任务</h3>${list.map(taskCard).join('') || '<p class="panel-note">当天没有任务安排</p>'}</section>`}</section>`;
 }
 
 async function directoryAction(name,id) {
   if (name === 'directory-reload') return loadDirectory();
+  if (name === 'directory-month-retry') return loadCalendarTasks(true);
   if (name === 'directory-member') { state.directoryMember=id; state.directoryTaskFilters={query:'',priority:'',filter:'all'}; state.directoryTab='tasks'; state.directoryDate=dateKey(); }
   if (name === 'directory-back') state.directoryMember='';
   if (name === 'directory-tab') state.directoryTab=id;
   if (name === 'directory-day') state.directoryDate=id;
   if (name === 'directory-today') state.directoryDate=dateKey();
-  if (name === 'directory-jump') return pickDate({value:state.directoryDate,title:'选择任务月份',onSelect(value){state.directoryDate=value;render(true);}});
+  if (name === 'directory-jump') return pickDate({value:state.directoryDate,title:'选择任务月份',onSelect(value){state.directoryDate=value;render(true);void loadCalendarTasks();}});
   render(true);
-  if (state.directoryTab === 'month') void loadCalendarMetadata(state.directoryDate.slice(0,4));
+  if (state.directoryTab === 'month') {
+    void loadCalendarMetadata(state.directoryDate.slice(0,4));
+    void loadCalendarTasks();
+  }
+  if (taskSearchActive()) void loadTaskSearch();
   if (state.directoryTab === 'logs' && canViewLog(user(),state.directoryMember)) await loadLogHistory();
 }
 
@@ -1470,7 +1506,7 @@ function updateDirectReviewerNote(form) {
 }
 
 async function taskForm(id = '') {
-  const t = id ? visibleTasks(state.db,user()).find(t => t.id === id) : null;
+  const t = id ? visibleTasks(state.db,user()).find(t => t.id === id) || state.taskLookup[id] : null;
   if (id && !canManageTask(user(),t)) return notify('没有修改这项任务的权限', true);
   try { const tags = await api('/tags'); if (Array.isArray(tags)) state.db.tags = tags; }
   catch (error) { return notify(error.message,true); }
@@ -1533,7 +1569,10 @@ async function logForm(id = '', selectedDate = '') {
   const initialContent = l ? sections.content : formatLogTodoLines(todos);
   const allMyTasks = visibleTasks(state.db, user()).filter(t => t.owners.includes(user().id) || (l?.taskId && t.id === l.taskId));
   const myTasks = [...allMyTasks].sort((a, b) => Number(b.id === l?.taskId) - Number(a.id === l?.taskId) || Number(a.status === 'done') - Number(b.status === 'done')).slice(0, 50);
-  const taskOptions = `<label>关联任务<select name="taskId"><option value="">不关联任务</option>${myTasks.map(t => `<option value="${esc(t.id)}" ${l?.taskId === t.id ? 'selected' : ''}>${esc(t.title)}</option>`).join('')}</select></label>`;
+  const originalTaskId = l?.taskId || '';
+  const originalTaskOption = originalTaskId && !myTasks.some(t => t.id === originalTaskId)
+    ? `<option value="${esc(originalTaskId)}" selected>保留原关联任务</option>` : '';
+  const taskOptions = `<label>关联任务<select name="taskId" data-original-task="${esc(originalTaskId)}"><option value="">不关联任务</option>${originalTaskOption}${myTasks.map(t => `<option value="${esc(t.id)}" ${originalTaskId === t.id ? 'selected' : ''}>${esc(t.title)}</option>`).join('')}</select></label>`;
   const savedFields = l ? `<input type="hidden" name="title" value="${esc(l.title ?? '')}"><input type="hidden" name="tagId" value="${esc(l.tagId ?? '')}">` : '';
   const editSupplement = l && todos.length ? `<div class="log-todo-supplement">${button('补入当日事项','log-insert-todos','','text-button')}</div>` : '';
   open(l ? `编辑${shortDate(l.date)}日志` : '写工作日志', `
@@ -1595,7 +1634,8 @@ async function logDetail(id) {
   const l = await findFullLog(id);
   if (!l) return;
   const linked = l.taskId ? visibleTasks(state.db,user()).find(t => t.id === l.taskId) : null;
-  const linkedBlock = linked ? `<div class="log-linked-task">${button(`关联任务 · ${esc(linked.title)}`, 'task', linked.id, 'soft-button')}</div>` : '';
+  const linkedBlock = l.taskId && (linked || state.db.taskSearchApi)
+    ? `<div class="log-linked-task">${button(linked ? `关联任务 · ${esc(linked.title)}` : '查看关联任务', 'task', l.taskId, 'soft-button')}</div>` : '';
   const canComment = canViewLog(user(), l.author) && l.author !== user().id;
   let entry = state.logComments[id];
   if (!entry || (entry.status === 'ready' && Date.now() - entry.checkedAt > 30000)) {
@@ -1768,7 +1808,7 @@ async function action(name, id, trigger = null) {
   }
   if (name === 'profile-details') return profileDetails();
   if (name === 'change-avatar') return document.querySelector('#avatar-file')?.click();
-  if (name === 'clear-task-search') { setTaskFilters({query:'',priority:'',filter:'all'}); render(); if (state.db?.taskSearchApi && state.taskView === 'list') void loadTaskSearch(1); return; }
+  if (name === 'clear-task-search') { setTaskFilters({query:'',priority:'',filter:'all'}); render(); void loadTaskSearch(); return; }
   if (name === 'password-form') return passwordForm();
   if (name === 'help') return helpDialog();
   if (name === 'about') return open('关于潘多拉', `<div class="about-content"><span class="brand-mark">P</span><h3>潘多拉</h3><p>智能掌上工作系统</p><span class="about-version">版本 ${APP_VERSION}</span><p class="help-note">让任务有进展，让工作有记录。</p></div>`);
@@ -1792,7 +1832,7 @@ async function action(name, id, trigger = null) {
   if (name === 'complete') return open('确认完成任务', `<p class="detail-copy">此操作会将整项任务标记完成，其他负责人也会看到已完成状态，无需审核。</p><div class="detail-actions confirm-actions">${button('确认完成','confirm-complete',id,'primary-button')}${button('返回任务','task',id)}</div>`);
   if (name === 'confirm-complete') return runExclusive(`complete:${id}`, trigger, () => save(async () => { await api(`/tasks/${id}/complete`, { method: 'POST' }); },'任务已完成，无需审核'));
   if (name === 'delete-task') {
-    const task = visibleTasks(state.db,user()).find(t => t.id === id);
+    const task = visibleTasks(state.db,user()).find(t => t.id === id) || state.taskLookup[id];
     if (!canDeleteTask(user(),task)) return notify('只有任务负责人或管理员、创始人可以申请删除任务',true);
     return open('申请删除任务', `<form class="modal-form" data-form="task-delete" data-id="${esc(id)}"><p class="panel-note">审核通过前任务继续有效。通过后任务归档，操作记录保留。</p><label>申请原因（选填）<textarea name="proposeReason" maxlength="500" rows="2" placeholder="说明申请删除原因，便于审核人判断"></textarea></label>${reviewerPicker()}<div class="modal-actions"><button type="submit" class="primary-button" data-action="confirm-delete" data-id="${esc(id)}">提交删除申请</button>${button('返回任务','task',id)}</div></form>`);
   }
@@ -1932,8 +1972,8 @@ document.addEventListener('click', async e => {
     if (state.route === 'calendar' && state.taskView === 'crm' && !crm.allowed()) state.taskView = state.prevTaskView || 'calendar';
     render(); window.scrollTo(0,0);
     if (state.route === 'calendar' && state.taskView === 'directory') void loadDirectory();
-    if (state.route === 'calendar' && state.taskView === 'calendar') void loadCalendarTasks();
-    if (state.route === 'calendar' && state.taskView === 'list' && state.db?.taskSearchApi) void loadTaskSearch(1);
+    void loadCalendarTasks();
+    void loadTaskSearch();
     if (state.route === 'calendar' && state.taskView === 'crm') void crm.enter();
     if (state.route === 'logs' && state.db.logSearchApi) void searchLogs();
     return;
@@ -1941,7 +1981,7 @@ document.addEventListener('click', async e => {
   if (el.dataset.filter) {
     setTaskFilters({filter:el.dataset.filter});
     render();
-    if (state.db?.taskSearchApi && state.taskView === 'list') void loadTaskSearch(1);
+    void loadTaskSearch();
     return;
   }
   if (el.dataset.mode) { state.calendarMode=el.dataset.mode; close(); render(); void loadCalendarTasks(); return; }
@@ -1959,8 +1999,8 @@ document.addEventListener('click', async e => {
     state.taskView = nextView;
     render();
     if (state.taskView === 'directory') void loadDirectory();
-    if (state.taskView === 'calendar') void loadCalendarTasks();
-    if (state.taskView === 'list' && state.db?.taskSearchApi) void loadTaskSearch(1);
+    void loadCalendarTasks();
+    void loadTaskSearch();
     return;
   }
   if (el.dataset.day) { state.calendarDate=el.dataset.day; render(); void loadCalendarTasks(); return; }
@@ -1998,10 +2038,10 @@ function updateTaskSearch(e) {
   const input = e.target;
   if (e.isComposing || !input.matches?.('[data-task-query]')) return;
   setTaskFilters({query:input.value});
-  if (state.db?.taskSearchApi && state.taskView === 'list') {
+  if (taskSearchActive()) {
     clearTimeout(taskSearchTimer);
     taskSearchTimer = setTimeout(() => {
-      if (state.route === 'calendar' && state.taskView === 'list' && state.db?.taskSearchApi) void loadTaskSearch(1);
+      void loadTaskSearch();
     }, 250);
     return;
   }
@@ -2056,7 +2096,7 @@ document.addEventListener('change', async e => {
     const data = form ? new FormData(form) : null;
     if (data) setTaskFilters({query:data.get('query') || '',priority:data.get('priority') || ''});
     render();
-    if (state.db?.taskSearchApi && state.taskView === 'list') void loadTaskSearch(1);
+    void loadTaskSearch();
     return;
   }
   if (e.target.matches('[data-calendar-date]')) {
@@ -2082,7 +2122,7 @@ document.addEventListener('submit', async e => {
   e.preventDefault(); const form=e.target, fd=new FormData(form), v=Object.fromEntries(fd.entries()), id=form.dataset.id;
   if (form.dataset.form === 'directory-search') { state.directoryQuery=v.query || ''; render(true); return; }
   if (form.dataset.form === 'log-filter') { readLogFilters(form); render(); if (state.db.logSearchApi || state.logRange !== '7') await loadLogHistory(); return; }
-  if (form.dataset.form === 'task-filter') { setTaskFilters({query:v.query || '',priority:v.priority || ''}); render(); if (state.db?.taskSearchApi && state.taskView === 'list') void loadTaskSearch(1); return; }
+  if (form.dataset.form === 'task-filter') { setTaskFilters({query:v.query || '',priority:v.priority || ''}); render(); void loadTaskSearch(); return; }
   if (form.dataset.form === 'login') {
     try {
       const r = await api('/auth/login', { method: 'POST', body: JSON.stringify({ identifier: v.identifier, password: v.password }) });
@@ -2149,6 +2189,7 @@ document.addEventListener('submit', async e => {
     if (!v.content?.trim()) return notify('请填写今日完成的工作', true);
     v.content = composeLogSections(v);
     if (v.content.length > 3000) return notify('日志内容合计不能超过 3000 字', true);
+    if (id && v.taskId === form.elements.taskId.dataset.originalTask) delete v.taskId;
     return submitOnce(form, () => save(
       () => submitWrite(form,'/logs',{logId:id || undefined,values:v}),`${shortDate(v.date)}日志已保存`));
   }
@@ -2249,7 +2290,7 @@ async function refreshWorkspace() {
   try {
     await loadWorkspace();
     await loadCalendarTasks(false);
-    if (state.route === 'calendar' && state.taskView === 'list' && state.db?.taskSearchApi) void loadTaskSearch(state.taskSearch.page || 1);
+    if (taskSearchActive()) void loadTaskSearch(state.taskSearch.page);
     if (state.route === 'calendar' && state.taskView === 'directory') void loadDirectory();
     // Keep form drafts and the reader's place while receiving updates.
     refreshView();

@@ -86,7 +86,9 @@ const storeSync = {
 const assignedGrants = new Map();
 let grantDelta;
 const customerGrants = new Map([['customer-1', [{ id: 'lin', name: '林予安', department: '产品设计部' }]]]);
-const revenue = [], contracts = [], logQueries = [], staffExportQueries = [], handovers = [], offboards = [];
+const revenue = [], contracts = [], logQueries = [], staffExportQueries = [], revenueExportQueries = [], handovers = [], offboards = [];
+const revenueWriteKeys = [], revenueReceipts = new Map();
+let dropRevenueResponse = false;
 let uploadedContract = false, currentUser = users[0], failLoad = false, unauthorized = false;
 const tasks = [{ id: 'task-1', title: '客户方案评审', detail: '确认方案与验收标准', dueAt: '2026-10-27T15:00', owners: ['lin'], ownerNames: ['林予安'] }];
 
@@ -194,11 +196,11 @@ await page.route('**/api/**', async route => {
     }
     if (p === '/crm/contracts/contract-1/file') return route.fulfill({ status: 200, body: '%PDF-1.7', contentType: 'application/octet-stream' });
     if (p === '/crm/staff/participation/export') {
-      const sp = new URL(req.url()).searchParams;
-      staffExportQueries.push({ from: sp.get('from') || '', to: sp.get('to') || '' });
+      staffExportQueries.push(Object.fromEntries(new URL(req.url()).searchParams));
       return route.fulfill({ status: 200, body: 'PK-export', contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     }
     if (p === '/crm/revenue/export' || p === '/crm/store/template') {
+      if (p === '/crm/revenue/export') revenueExportQueries.push(Object.fromEntries(new URL(req.url()).searchParams));
       return route.fulfill({ status: 200, body: 'PK-export', contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     }
     if (p === '/crm/revenue/business') return send([{ id: 'biz-salon-1', businessNumber: 'SX-SALON1', kind: 'SALON', businessDate: '2026-10-23' }]);
@@ -284,9 +286,18 @@ await page.route('**/api/**', async route => {
     return send({});
   }
   if (p === '/crm/revenue' && method === 'POST') {
+    const key = req.headers()['x-pandora-write-key'];
+    revenueWriteKeys.push(key);
+    if (revenueReceipts.has(key)) return send({ id: revenueReceipts.get(key) });
     const num = body.sourceType === 'MEMBERSHIP_FEE' ? '会费收款' : 'SX-SALON1';
     revenue.push({ ...body, id: 'revenue-' + (revenue.length + 1), kind: body.sourceType === 'SERVICE_ITEM' ? 'SALON' : null, businessNumber: num });
-    return send({ id: 'revenue-' + revenue.length });
+    const { id } = revenue.at(-1);
+    if (key) revenueReceipts.set(key, id);
+    if (dropRevenueResponse) {
+      dropRevenueResponse = false;
+      return route.abort('connectionreset');
+    }
+    return send({ id });
   }
   if (p === '/crm/staff/lin/contracts' && method === 'POST') {
     contracts.push({ ...body, id: 'contract-1', userId: 'lin', status: body.indefinite ? 'INDEFINITE' : 'PENDING' });
@@ -423,6 +434,13 @@ try {
   // Staff export + contract upload/download with indefinite option
   const [annualDownload] = await Promise.all([page.waitForEvent('download'), page.locator('[data-action=crm-staff-export-year]').click()]);
   assert.match(annualDownload.suggestedFilename(), /^员工事项参与统计-2026-01-01_2026-12-31\.xlsx$/);
+  await page.locator('#crm-staff-export-range [name=from]').fill('');
+  const staffExport = page.locator('#crm-staff-export-range [data-action=crm-export-staff]');
+  await Promise.all([page.waitForEvent('download'), staffExport.click()]);
+  assert.deepEqual(staffExportQueries.at(-1), {to:'2026-12-31'});
+  await page.locator('#crm-staff-export-range [name=to]').fill('');
+  await Promise.all([page.waitForEvent('download'), staffExport.click()]);
+  assert.deepEqual(staffExportQueries.at(-1), {});
   await page.locator('[data-action=crm-staff][data-id=lin]').click();
   await page.getByRole('button', { name: '登记合同', exact: true }).click();
   await page.locator('#crm-form [name=title]').fill('劳动合同测试');
@@ -443,6 +461,11 @@ try {
   revenue.push({id:'manual', amount:100, status:'RECEIVED', entryDate:'2026-01-01', sourceType:'OTHER'},
     {id:'mall', amount:1000, imported:true, status:'REVIEW', entryDate:'2026-01-01', sourceType:'MALL_ORDER'});
   await go('营收台账');
+  await page.locator('#crm-revenue-range [name=from]').fill('2026-09-01');
+  await page.locator('#crm-revenue-range [name=to]').fill('2026-09-30');
+  const [revenueDownload] = await Promise.all([page.waitForEvent('download'), page.locator('[data-action=crm-export-revenue]').click()]);
+  assert.deepEqual(revenueExportQueries.at(-1), {from:'2026-09-01',to:'2026-09-30'});
+  assert.equal(revenueDownload.suggestedFilename(), '营收台账-2026-09-01_2026-09-30.xlsx');
   await page.locator('[data-action=crm-refund][data-id=mall]').click();
   await page.locator('#crm-form [name=amount]').fill('200');
   await page.locator('#crm-form [name=reason]').fill('平台凭证');
@@ -452,11 +475,17 @@ try {
   await page.locator('[data-action=crm-refund][data-id=manual]').click();
   await page.locator('#crm-form [name=amount]').fill('10');
   await page.locator('#crm-form [name=reason]').fill('退差价');
+  dropRevenueResponse = true;
+  await page.locator('#crm-form button[type=submit]').click();
+  await page.locator('#form-error').getByText(/网络连接失败/).waitFor();
   await page.locator('#crm-form button[type=submit]').click();
   await page.locator('#detail-dialog').waitFor({ state:'hidden' }); await waitReload();
   assert.equal(revenue.at(-1).originalRevenueId, 'manual');
+  assert.equal(revenue.filter(row => row.originalRevenueId === 'manual').length, 1);
+  assert.match(revenueWriteKeys.at(-1), /^[a-f0-9]{32}$/);
+  assert.equal(revenueWriteKeys.at(-1), revenueWriteKeys.at(-2));
   assert.equal(await page.locator('[data-action=crm-delete-revenue]').count(), 0);
-  checks.push('手工原单退款和商城部分退款核对');
+  checks.push('手工退款回包丢失后重试复用提交标识，商城部分退款核对正常');
 
   // Top Ten Highlights
   await go('十大内容');

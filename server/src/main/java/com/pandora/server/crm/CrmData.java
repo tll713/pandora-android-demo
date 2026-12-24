@@ -491,7 +491,7 @@ public final class CrmData {
 
     /** 20 列单表线上商城订单解析行。 */
     public record FlatMallOrder(int rowNumber, String seqNo, String userName, LocalDate membershipEndsOn,
-                                String memberNotes, BigDecimal memberSavedAmount, int activityCount, int missedPrizeCount,
+                                String memberNotes, BigDecimal memberSavedAmount, Integer activityCount, Integer missedPrizeCount,
                                 String orderNo, String consignee, String phone, String shippingAddress,
                                 String tradeNo, String expressCompany, String trackingNo, String productInfo,
                                 BigDecimal orderAmount, BigDecimal paidAmount,

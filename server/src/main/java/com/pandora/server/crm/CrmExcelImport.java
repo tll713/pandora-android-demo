@@ -533,8 +533,8 @@ public class CrmExcelImport {
             LocalDate membershipEndsOn = parseOptionalDate(getter.apply(2), excelRow, 2, date1904);
             String memberNotes = cleanText(getter.apply(3), excelRow, 3, false, 500);
             BigDecimal memberSavedAmount = parseAmount(getter.apply(4), excelRow, 4, false);
-            int activityCount = parseNonNegInt(getter.apply(5), excelRow, 5);
-            int missedPrizeCount = parseNonNegInt(getter.apply(6), excelRow, 6);
+            Integer activityCount = parseNonNegInt(getter.apply(5), excelRow, 5);
+            Integer missedPrizeCount = parseNonNegInt(getter.apply(6), excelRow, 6);
             String orderNo = cleanText(getter.apply(7), excelRow, 7, true, 100);
             if (!seenOrders.add(orderNo)) {
                 throw cellError(excelRow, COLUMNS.get(7), "订单编号重复");
@@ -556,6 +556,7 @@ public class CrmExcelImport {
                 throw cellError(excelRow, COLUMNS.get(19), "无法识别该支付状态，请填写未支付/已支付/已退款等标准状态");
             }
             BigDecimal paidAmount = parseAmount(getter.apply(16), excelRow, 16, paymentStatus != RevenueStatus.PENDING);
+            if (paidAmount == null) paidAmount = BigDecimal.ZERO.setScale(2);
             String orderStatusRaw = cleanText(getter.apply(17), excelRow, 17, true, 40);
             BusinessStatus orderStatus = ORDER_STATUS_MAP.get(orderStatusRaw);
             if (orderStatus == null) {
@@ -611,9 +612,9 @@ public class CrmExcelImport {
         return value;
     }
 
-    private static int parseNonNegInt(String raw, int row, int colIdx) {
+    private static Integer parseNonNegInt(String raw, int row, int colIdx) {
         String value = raw == null ? "" : raw.strip();
-        if (value.isEmpty() || "-".equals(value) || "无".equals(value)) return 0;
+        if (value.isEmpty() || "-".equals(value) || "无".equals(value)) return null;
         try {
             BigDecimal bd = new BigDecimal(value);
             if (bd.signum() < 0 || bd.stripTrailingZeros().scale() > 0 || bd.compareTo(BigDecimal.valueOf(Integer.MAX_VALUE)) > 0) {
@@ -633,7 +634,7 @@ public class CrmExcelImport {
         value = value.replace(",", "");
         if (value.isEmpty() || "-".equals(value)) {
             if (required) throw cellError(row, COLUMNS.get(colIdx), "不能为空");
-            return BigDecimal.ZERO.setScale(2, RoundingMode.UNNECESSARY);
+            return null;
         }
         try {
             BigDecimal bd = new BigDecimal(value).stripTrailingZeros();

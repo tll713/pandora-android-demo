@@ -86,10 +86,10 @@ public class TaskService {
         return WriteReceiptService.hash(versionData.toString());
     }
 
-    /** 主日历只返回当前用户负责且与所选范围相交的任务。 */
-    public List<Task> getCalendarTasks(User user, java.time.LocalDate from, java.time.LocalDate to) {
+    /** 日历只返回指定成员负责且与所选范围相交的任务。 */
+    public List<Task> getCalendarTasks(String owner, java.time.LocalDate from, java.time.LocalDate to) {
         if (from == null || to == null || to.isBefore(from)) throw new IllegalArgumentException("日期范围无效");
-        return taskRepository.findCalendarTasks(user.getId(), from.atStartOfDay(), to.plusDays(1).atStartOfDay());
+        return taskRepository.findCalendarTasks(owner, from.atStartOfDay(), to.plusDays(1).atStartOfDay());
     }
 
     /** 精简工作台摘要：供万级任务场景下免全量拉取返回看板 Top-20 与核心计数。 */
@@ -241,18 +241,22 @@ public class TaskService {
     }
 
     /** 任务列表服务端分页检索。 */
-    public Map<String, Object> searchTasks(User user, String scope, String status, String priority, String q, int page, int size) {
+    public Map<String, Object> searchTasks(User user, String scope, String owner, String status, String priority, String q, int page, int size) {
         int p = Math.max(1, page);
         int s = Math.max(1, Math.min(100, size));
         LocalDateTime now = LocalDateTime.now(businessClock);
         StringBuilder where = new StringBuilder(" WHERE t.deleted = FALSE");
         appendVisibleTaskClause(where, user);
 
-        if ("mine".equalsIgnoreCase(scope)) {
-            where.append(" AND EXISTS (SELECT 1 FROM task_owners om WHERE om.task_id = t.id AND om.user_id = :actor)");
+        String ownerId = "mine".equalsIgnoreCase(scope) ? user.getId() : owner;
+        if (ownerId != null) {
+            where.append(" AND EXISTS (SELECT 1 FROM task_owners om WHERE om.task_id = t.id AND om.user_id = :owner)");
         }
         String normalizedStatus = status == null ? "" : status.trim().toLowerCase(Locale.ROOT);
-        if ("overdue".equals(normalizedStatus)) {
+        boolean focus = "focus".equals(normalizedStatus);
+        if (focus) {
+            where.append(" AND EXISTS (SELECT 1 FROM pins p WHERE p.task_id = t.id AND p.user_id = :actor)");
+        } else if ("overdue".equals(normalizedStatus)) {
             where.append(" AND t.status <> 'DONE' AND t.due_at < :now");
         } else if ("unfinished".equals(normalizedStatus)) {
             where.append(" AND t.status <> 'DONE'");
@@ -275,10 +279,13 @@ public class TaskService {
         var listSpec = bindVisibleParams(db.sql("""
                 SELECT t.id, t.title, t.detail, t.priority, t.start_at, t.due_at, t.status,
                        t.creator_id, t.created_at, t.completed_at, t.revision, t.tag_id
-                FROM tasks t""" + where + " ORDER BY t.due_at ASC, t.id ASC LIMIT :limit OFFSET :offset"), user)
-                .param("limit", s).param("offset", (p - 1) * s);
+                FROM tasks t""" + where + " ORDER BY t.due_at ASC, t.id ASC LIMIT :limit OFFSET :offset"), user);
 
-        if ("mine".equalsIgnoreCase(scope) && user.isGlobal()) {
+        if (ownerId != null) {
+            countSpec = countSpec.param("owner", ownerId);
+            listSpec = listSpec.param("owner", ownerId);
+        }
+        if (focus && user.isGlobal()) {
             countSpec = countSpec.param("actor", user.getId());
             listSpec = listSpec.param("actor", user.getId());
         }
@@ -300,9 +307,11 @@ public class TaskService {
         }
 
         long total = countOrZero(countSpec.query(Long.class).single());
-        List<TaskProjection> rows = listSpec.query(this::mapProjection).list();
-        List<Map<String, Object>> items = hydrateTaskMaps(rows, false);
         int totalPages = (int) Math.max(1, (total + s - 1) / s);
+        p = Math.min(p, totalPages);
+        List<TaskProjection> rows = listSpec.param("limit", s).param("offset", (long) (p - 1) * s)
+                .query(this::mapProjection).list();
+        List<Map<String, Object>> items = hydrateTaskMaps(rows, false);
         return Map.of("items", items, "total", total, "page", p, "size", s, "totalPages", totalPages);
     }
 
@@ -469,6 +478,11 @@ public class TaskService {
 
     public boolean canSeeUser(User user, String targetId) {
         return canSeeUser(user, userRepository.findById(targetId).orElse(null));
+    }
+
+    public boolean canViewMemberTasks(User user, String memberId) {
+        return userRepository.findById(memberId).filter(User::isEnabled)
+                .filter(member -> canSeeUser(user, member)).isPresent();
     }
 
     private boolean canSeeUser(User user, User target) {

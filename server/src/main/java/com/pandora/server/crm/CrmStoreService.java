@@ -5,6 +5,7 @@ import jakarta.validation.Validator;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -48,32 +49,29 @@ public class CrmStoreService {
     public record Row<T>(int number, T value) {}
     public record LinkedMember(String membershipId, String customerId) {}
     public record LinkedOrder(String businessId, String customerId, String revenueId) {}
-    public record ExistingOrderRow(String externalKey, String businessId, String customerId, String revenueId, boolean hasDetail) {}
+    private record ExistingOrderRow(String businessId, String customerId, String revenueId, boolean hasDetail,
+                                    RevenueStatus paymentStatus) {}
 
     private static final class CustomerIntent {
-        final String mergeKey;
         final String phone;
         final String normPhone;
         final String displayName;
         final int firstRow;
         boolean hasMembership;
         LocalDate earliestOrderDate;
-        LocalDateTime latestOrderAt;
         LocalDate membershipEndsOn;
         String memberNotes = "";
-        BigDecimal memberSavedAmount = BigDecimal.ZERO;
-        int activityCount;
-        int missedPrizeCount;
+        BigDecimal memberSavedAmount;
+        Integer activityCount;
+        Integer missedPrizeCount;
         String resolvedCustomerId;
         String existingMembershipId;
 
-        CustomerIntent(String mergeKey, String phone, String normPhone, String displayName, int firstRow, LocalDate firstOrderDate) {
-            this.mergeKey = mergeKey;
+        CustomerIntent(String phone, String normPhone, String displayName, int firstRow) {
             this.phone = phone;
             this.normPhone = normPhone;
             this.displayName = displayName;
             this.firstRow = firstRow;
-            this.earliestOrderDate = firstOrderDate;
         }
 
         void mergeOrder(FlatMallOrder o) {
@@ -81,29 +79,16 @@ public class CrmStoreService {
             if (earliestOrderDate == null || orderDate.isBefore(earliestOrderDate)) {
                 earliestOrderDate = orderDate;
             }
-            boolean rowHasMember = o.membershipEndsOn() != null
+            hasMembership |= o.membershipEndsOn() != null
                     || !o.memberNotes().isEmpty()
-                    || o.memberSavedAmount().signum() > 0
-                    || o.activityCount() > 0
-                    || o.missedPrizeCount() > 0;
-            if (!rowHasMember) return;
-            boolean takeLatest = !hasMembership
-                    || latestOrderAt == null
-                    || o.orderedAt().isAfter(latestOrderAt)
-                    || (o.orderedAt().isEqual(latestOrderAt) && o.membershipEndsOn() != null
-                        && (membershipEndsOn == null || o.membershipEndsOn().isAfter(membershipEndsOn)));
-            hasMembership = true;
-            if (takeLatest) {
-                latestOrderAt = o.orderedAt();
-                if (o.membershipEndsOn() != null) membershipEndsOn = o.membershipEndsOn();
-                if (!o.memberNotes().isEmpty()) memberNotes = o.memberNotes();
-                memberSavedAmount = o.memberSavedAmount();
-                activityCount = o.activityCount();
-                missedPrizeCount = o.missedPrizeCount();
-            } else {
-                if (membershipEndsOn == null && o.membershipEndsOn() != null) membershipEndsOn = o.membershipEndsOn();
-                if (memberNotes.isEmpty() && !o.memberNotes().isEmpty()) memberNotes = o.memberNotes();
-            }
+                    || (o.memberSavedAmount() != null && o.memberSavedAmount().signum() > 0)
+                    || (o.activityCount() != null && o.activityCount() > 0)
+                    || (o.missedPrizeCount() != null && o.missedPrizeCount() > 0);
+            if (o.membershipEndsOn() != null) membershipEndsOn = o.membershipEndsOn();
+            if (!o.memberNotes().isEmpty()) memberNotes = o.memberNotes();
+            if (o.memberSavedAmount() != null) memberSavedAmount = o.memberSavedAmount();
+            if (o.activityCount() != null) activityCount = o.activityCount();
+            if (o.missedPrizeCount() != null) missedPrizeCount = o.missedPrizeCount();
         }
     }
 
@@ -113,7 +98,7 @@ public class CrmStoreService {
      * 2. 分片 IN 查询已有订单、客户（走 phone_normalized 索引）与商城会员，无全表扫描、无全局来源锁；
      * 3. 批量 JDBC 原子落库。
      */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public ImportResult importFlatOrders(Actor actor, String source, List<FlatMallOrder> orders) {
         actor.require(Permission.MALL_IMPORT);
         source = sourceName(source);
@@ -122,28 +107,40 @@ public class CrmStoreService {
         }
         LocalDate today = today();
 
-        // Phase A: in-memory deduplication & customer/member intent merge
-        Map<String, CustomerIntent> intentsByKey = new LinkedHashMap<>();
-        Map<String, String> orderHashByOrderNo = new HashMap<>(orders.size() * 2);
         Map<String, FlatMallOrder> orderByHash = new LinkedHashMap<>(orders.size() * 2);
         for (FlatMallOrder o : orders) {
-            String hash = key(o.orderNo());
-            if (orderByHash.putIfAbsent(hash, o) != null) {
+            if (orderByHash.putIfAbsent(key(o.orderNo()), o) != null) {
                 throw CrmExcelImport.cellError(o.rowNumber(), "订单编号", "订单编号重复");
             }
-            orderHashByOrderNo.put(o.orderNo(), hash);
+        }
+        Map<String, ExistingOrderRow> existingOrders = loadExistingOrders(source, orderByHash.keySet().stream().sorted().toList());
 
+        Map<String, CustomerIntent> intentsByKey = new LinkedHashMap<>();
+        Map<String, CustomerIntent> customerByOrder = new HashMap<>();
+        for (var entry : orderByHash.entrySet()) {
+            FlatMallOrder o = entry.getValue();
+            ExistingOrderRow existing = existingOrders.get(entry.getKey());
+            if (existing != null) {
+                validateExcelPaymentStatus(o, existing.paymentStatus());
+                if (existing.customerId() == null) {
+                    throw CrmExcelImport.cellError(o.rowNumber(), "订单编号", "既有订单缺少所属客户，请先核对订单归属");
+                }
+            }
             String normPhone = normalizePhone(o.phone());
             String displayName = !o.userName().isEmpty() ? o.userName()
                     : (!o.consignee().isEmpty() ? o.consignee() : normPhone);
-            String mergeKey = !normPhone.isEmpty() ? "P:" + normPhone : "N:" + displayName;
+            String mergeKey = !normPhone.isEmpty() ? "P:" + normPhone
+                    : (existing == null ? "N:" + displayName : "C:" + existing.customerId());
             CustomerIntent intent = intentsByKey.computeIfAbsent(mergeKey,
-                    k -> new CustomerIntent(k, o.phone(), normPhone, displayName, o.rowNumber(), o.orderedAt().toLocalDate()));
-            intent.mergeOrder(o);
+                    k -> new CustomerIntent(o.phone(), normPhone, displayName, o.rowNumber()));
+            customerByOrder.put(o.orderNo(), intent);
+            if (existing != null) {
+                if (intent.resolvedCustomerId != null && !intent.resolvedCustomerId.equals(existing.customerId())) {
+                    throw CrmExcelImport.cellError(o.rowNumber(), "订单编号", "表内订单的客户归属冲突，请先核对所属客户");
+                }
+                intent.resolvedCustomerId = existing.customerId();
+            }
         }
-
-        // Phase B: chunked IN pre-queries (zero full-table scans)
-        Map<String, ExistingOrderRow> existingOrders = loadExistingOrders(source, new ArrayList<>(orderByHash.keySet()));
 
         Set<String> phonesToLookup = new LinkedHashSet<>();
         Set<String> namesToLookup = new LinkedHashSet<>();
@@ -163,33 +160,44 @@ public class CrmStoreService {
                     throw CrmExcelImport.cellError(intent.firstRow, "手机号", "该手机号命中多位既有客户，请先在 App 合并重复客户");
                 }
                 if (hits.size() == 1) {
+                    if (intent.resolvedCustomerId != null && !intent.resolvedCustomerId.equals(hits.getFirst())) {
+                        throw CrmExcelImport.cellError(intent.firstRow, "手机号", "手机号与既有订单的所属客户不一致，请先核对客户归属");
+                    }
                     intent.resolvedCustomerId = hits.getFirst();
-                    matchedCustomerIds.add(intent.resolvedCustomerId);
                 }
-            } else {
+            } else if (intent.resolvedCustomerId == null) {
                 List<String> hits = customersByName.getOrDefault(intent.displayName, List.of());
                 if (hits.size() == 1) {
                     intent.resolvedCustomerId = hits.getFirst();
-                    matchedCustomerIds.add(intent.resolvedCustomerId);
                 }
             }
             if (intent.resolvedCustomerId == null) {
                 intent.resolvedCustomerId = newId();
                 newCustomers.add(intent);
+            } else {
+                matchedCustomerIds.add(intent.resolvedCustomerId);
             }
         }
 
-        // For existing orders whose customer was already bound, preserve existing customerId
+        // Apply supplied membership values in order, including when multiple phone values resolve to one customer.
+        Map<String, CustomerIntent> membershipsByCustomer = new LinkedHashMap<>();
+        var membershipOrder = Comparator.comparing(FlatMallOrder::orderedAt)
+                .thenComparing(FlatMallOrder::membershipEndsOn, Comparator.nullsFirst(Comparator.naturalOrder()))
+                .thenComparing(Comparator.comparingInt(FlatMallOrder::rowNumber).reversed());
+        for (FlatMallOrder o : orders.stream().sorted(membershipOrder).toList()) {
+            CustomerIntent intent = customerByOrder.get(o.orderNo());
+            membershipsByCustomer.computeIfAbsent(intent.resolvedCustomerId, id -> intent).mergeOrder(o);
+        }
         Map<String, String> existingMallMemberships = loadExistingMallMemberships(new ArrayList<>(matchedCustomerIds));
         List<CustomerIntent> newMemberships = new ArrayList<>();
         List<CustomerIntent> updateMemberships = new ArrayList<>();
-        for (CustomerIntent intent : intentsByKey.values()) {
-            if (!intent.hasMembership) continue;
+        for (CustomerIntent intent : membershipsByCustomer.values()) {
             String existingMemId = existingMallMemberships.get(intent.resolvedCustomerId);
-            if (existingMemId != null) {
+            if (existingMemId != null && (intent.hasMembership || intent.memberSavedAmount != null
+                    || intent.activityCount != null || intent.missedPrizeCount != null)) {
                 intent.existingMembershipId = existingMemId;
                 updateMemberships.add(intent);
-            } else {
+            } else if (existingMemId == null && intent.hasMembership) {
                 intent.existingMembershipId = newId();
                 newMemberships.add(intent);
             }
@@ -211,18 +219,15 @@ public class CrmStoreService {
 
         List<NewOrderWrite> toInsert = new ArrayList<>();
         List<UpdateOrderWrite> toUpdate = new ArrayList<>();
-        for (FlatMallOrder o : orders) {
-            String hash = orderHashByOrderNo.get(o.orderNo());
+        for (var entry : orderByHash.entrySet()) {
+            String hash = entry.getKey();
+            FlatMallOrder o = entry.getValue();
             String title = buildOrderTitle(o);
             ExistingOrderRow existing = existingOrders.get(hash);
             if (existing != null) {
                 toUpdate.add(new UpdateOrderWrite(existing, title, o));
             } else {
-                String normPhone = normalizePhone(o.phone());
-                String displayName = !o.userName().isEmpty() ? o.userName()
-                        : (!o.consignee().isEmpty() ? o.consignee() : normPhone);
-                String mergeKey = !normPhone.isEmpty() ? "P:" + normPhone : "N:" + displayName;
-                String customerId = intentsByKey.get(mergeKey).resolvedCustomerId;
+                String customerId = customerByOrder.get(o.orderNo()).resolvedCustomerId;
                 toInsert.add(new NewOrderWrite(newId(), newId(), customerId, hash, title, o));
             }
         }
@@ -362,6 +367,16 @@ public class CrmStoreService {
         return new ImportResult(newMemberships.size(), updateMemberships.size(), toInsert.size(), toUpdate.size());
     }
 
+    private static void validateExcelPaymentStatus(FlatMallOrder order, RevenueStatus previous) {
+        RevenueStatus incoming = order.paymentStatus();
+        boolean rollsBackRefund = (previous == RevenueStatus.REFUNDED && incoming != RevenueStatus.REFUNDED)
+                || ((previous == RevenueStatus.REVIEW || previous == RevenueStatus.PARTIAL)
+                    && (incoming == RevenueStatus.RECEIVED || incoming == RevenueStatus.PENDING));
+        if (rollsBackRefund || (previous == RevenueStatus.RECEIVED && incoming == RevenueStatus.PENDING)) {
+            throw CrmExcelImport.cellError(order.rowNumber(), "支付状态", "文件会回退已记录的收款或退款状态，请核对并使用最新订单表");
+        }
+    }
+
     private void batchInsertCustomers(List<CustomerIntent> list) {
         jdbc.batchUpdate("""
                 INSERT INTO crm_customers (id, name, type, tier, phone, phone_normalized, company, notes)
@@ -389,9 +404,9 @@ public class CrmStoreService {
             else ps.setNull(5, Types.DATE);
             ps.setBoolean(6, active);
             ps.setString(7, emptyToNull(c.memberNotes));
-            ps.setBigDecimal(8, c.memberSavedAmount);
-            ps.setInt(9, c.activityCount);
-            ps.setInt(10, c.missedPrizeCount);
+            ps.setBigDecimal(8, Objects.requireNonNullElse(c.memberSavedAmount, BigDecimal.ZERO));
+            ps.setInt(9, Objects.requireNonNullElse(c.activityCount, 0));
+            ps.setInt(10, Objects.requireNonNullElse(c.missedPrizeCount, 0));
         });
     }
 
@@ -399,25 +414,25 @@ public class CrmStoreService {
         jdbc.batchUpdate("""
                 UPDATE crm_memberships
                 SET ends_on = COALESCE(?, ends_on),
-                    active = ?,
-                    notes = CASE WHEN ? IS NOT NULL AND ? <> '' THEN ? ELSE notes END,
-                    saved_amount = ?,
-                    activity_count = ?,
-                    missed_prize_count = ?
+                    active = COALESCE(?, active),
+                    notes = COALESCE(?, notes),
+                    saved_amount = COALESCE(?, saved_amount),
+                    activity_count = COALESCE(?, activity_count),
+                    missed_prize_count = COALESCE(?, missed_prize_count)
                 WHERE id = ?
                 """, list, BATCH_CHUNK, (ps, c) -> {
-            boolean active = c.membershipEndsOn == null || !c.membershipEndsOn.isBefore(today);
-            if (c.membershipEndsOn != null) ps.setDate(1, Date.valueOf(c.membershipEndsOn));
-            else ps.setNull(1, Types.DATE);
-            ps.setBoolean(2, active);
-            String notesVal = emptyToNull(c.memberNotes);
-            ps.setString(3, notesVal);
-            ps.setString(4, notesVal);
-            ps.setString(5, notesVal);
-            ps.setBigDecimal(6, c.memberSavedAmount);
-            ps.setInt(7, c.activityCount);
-            ps.setInt(8, c.missedPrizeCount);
-            ps.setString(9, c.existingMembershipId);
+            if (c.membershipEndsOn == null) {
+                ps.setNull(1, Types.DATE);
+                ps.setNull(2, Types.BOOLEAN);
+            } else {
+                ps.setDate(1, Date.valueOf(c.membershipEndsOn));
+                ps.setBoolean(2, !c.membershipEndsOn.isBefore(today));
+            }
+            ps.setString(3, emptyToNull(c.memberNotes));
+            ps.setBigDecimal(4, c.memberSavedAmount);
+            ps.setObject(5, c.activityCount, Types.INTEGER);
+            ps.setObject(6, c.missedPrizeCount, Types.INTEGER);
+            ps.setString(7, c.existingMembershipId);
         });
     }
 
@@ -430,15 +445,16 @@ public class CrmStoreService {
             params[0] = source;
             for (int j = 0; j < chunk.size(); j++) params[j + 1] = chunk.get(j);
             jdbc.query("""
-                    SELECT o.external_id, o.business_id, b.customer_id, o.revenue_id,
+                    SELECT o.external_id, o.business_id, b.customer_id, o.revenue_id, r.status,
                            CASE WHEN d.business_id IS NOT NULL THEN TRUE ELSE FALSE END AS has_detail
                     FROM crm_store_orders o
                     JOIN crm_business b ON b.id = o.business_id
+                    JOIN crm_revenue r ON r.id = o.revenue_id
                     LEFT JOIN crm_store_order_details d ON d.business_id = o.business_id
-                    WHERE o.source_name = ? AND o.external_id IN (""" + placeholders + ")",
+                    WHERE o.source_name = ? AND o.external_id IN (""" + placeholders + ") ORDER BY o.external_id FOR UPDATE",
                     rs -> {
-                        String ext = rs.getString(1);
-                        map.put(ext, new ExistingOrderRow(ext, rs.getString(2), rs.getString(3), rs.getString(4), rs.getBoolean(5)));
+                        map.put(rs.getString(1), new ExistingOrderRow(rs.getString(2), rs.getString(3), rs.getString(4),
+                                rs.getBoolean(6), RevenueStatus.valueOf(rs.getString(5))));
                     }, params);
         }
         return map;

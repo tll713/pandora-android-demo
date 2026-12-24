@@ -240,6 +240,20 @@ class SecurityAndConcurrencyTest {
     }
 
     @Test
+    void editingLogContentPreservesCompletedTaskAndAllowsExplicitUnlink() {
+        String taskId = createTask();
+        String today = LocalDate.now().toString();
+        WorkLog log = logs.saveLog(employee, Map.of("date", today, "content", "原始日报", "taskId", taskId), null);
+        service.completeTask(employee, taskId);
+
+        logs.saveLog(employee, Map.of("date", today, "content", "补充进展"), log.getId());
+        assertEquals(taskId, workLogs.findById(log.getId()).orElseThrow().getTaskId());
+
+        logs.saveLog(employee, Map.of("date", today, "content", "补充进展", "taskId", ""), log.getId());
+        assertEquals("", workLogs.findById(log.getId()).orElseThrow().getTaskId());
+    }
+
+    @Test
     void concurrentFirstLogWritesProduceOneDailyLogAndKeepTheOtherVersion() throws Exception {
         String today = LocalDate.now().toString();
         assertEquals(List.of(true, true), race(

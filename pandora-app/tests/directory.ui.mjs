@@ -16,7 +16,7 @@ const members = [
   {id:'disabled',name:'停用成员',department:'产品设计部',role:'EMPLOYEE',roleName:'员工',enabled:false}
 ];
 const comments = [];
-let current = members[0], failDirectory = false, failHistory = false, directoryContacts;
+let current = members[0], failDirectory = false, failHistory = false, directoryContacts, compact = false;
 const tasks = Array.from({length:6},(_,i) => ({id:`task${i}`,title:`客户交付 ${i+1}`,detail:'核对交付记录与验收安排',owners:['lin'],creator:'manager',startAt:'2026-11-12T09:00',dueAt:'2026-11-15T18:00',priority:'medium',status:'doing',tagId:'design',createdAt:'2026-11-10T08:00',history:[]}));
 tasks.push({...tasks[0],id:'own-task',title:'本人交付任务',owners:['admin','lin'],creator:'admin'});
 tasks.push({...tasks[0],id:'private-task',title:'市场内部任务',owners:['chen'],creator:'chen'});
@@ -32,7 +32,28 @@ await page.route('**/api/**',async route => {
   const respond = (json,status = 200) => route.fulfill({json,status});
   if (url.pathname === '/api/calendar/metadata') return respond({year:Number(url.searchParams.get('year')),published:false,holidays:{},solarTerms:{}});
   if (url.pathname === '/api/auth/login') return respond({token:`directory-${current.id}`,user:current});
-  if (url.pathname === '/api/workspace') return respond({user:current,db});
+  if (url.pathname === '/api/workspace') {
+    if (!compact) return respond({user:current,db});
+    const boardItems = tasks.filter(t => t.owners.includes(current.id) && t.status !== 'done').slice(0,20);
+    return respond({user:current,db:{...db,tasks:undefined,taskSummary:{boardItems},taskSearchApi:true,calendarRangeApi:true}});
+  }
+  if (url.pathname === '/api/tasks/search') {
+    const {owner = current.id, status, priority, q, page, size} = Object.fromEntries(url.searchParams);
+    const items = tasks.filter(t => t.owners.includes(owner)
+      && (status === 'focus' ? db.pins[current.id]?.includes(t.id) : status === 'all' || t.status === status)
+      && (priority === 'all' || t.priority === priority) && t.title.includes(q));
+    return respond({items:items.slice((page - 1) * size, page * size), total:items.length,
+      page:Number(page), totalPages:Math.max(1,Math.ceil(items.length / size))});
+  }
+  if (url.pathname === '/api/calendar/tasks') {
+    const {owner = current.id, from, to} = Object.fromEntries(url.searchParams);
+    return respond(tasks.filter(t => t.owners.includes(owner) && t.startAt.slice(0,10) <= to && t.dueAt.slice(0,10) >= from));
+  }
+  if (/\/tasks\/[^/]+\/pin$/.test(url.pathname)) {
+    const id = url.pathname.split('/')[3];
+    db.pins[current.id] = db.pins[current.id].filter(pinnedId => pinnedId !== id);
+    return respond(db.pins[current.id]);
+  }
   if (url.pathname === '/api/directory') return failDirectory ? respond({error:'联系人暂不可用'},500) : respond(directoryContacts ?? members.filter(u => u.enabled !== false));
   if (url.pathname === '/api/tags') return respond(db.tags);
   if (url.pathname === '/api/logs/history') return failHistory ? respond({error:'历史日志暂不可用'},500) : respond([{id:'old-log',author:'lin',date:'2026-09-03',title:'九月工作记录',content:'历史交付记录',versions:[]}]);
@@ -131,7 +152,7 @@ try {
   assert.equal(logId,'my-log');
   assert.equal(values.title,editTitle);
   assert.equal(values.tagId,'design');
-  assert.equal(values.taskId,'own-task');
+  assert.equal(values.taskId,undefined);
   assert.ok(values.content.includes(updatedDraft));
   await page.locator('#modal').waitFor({state:'hidden'});
   await go('logs');
@@ -458,6 +479,48 @@ try {
   assert.match(await page.locator('.directory-profile').innerText(), /陈嘉宁（新）/);
   assert.match(await page.locator('.directory-profile').innerText(), /客户服务部/);
   checks.push('在线同步刷新通讯录手机号，旧联系人响应不会覆盖工作区最新姓名和部门');
+
+  compact = true;
+  tasks.push(...Array.from({length:15}, (_,i) => ({...tasks[0],id:`later-${i}`,title:`后续任务 ${i}`})));
+  db.pins.lin = ['later-14'];
+  const employeeLog = db.logs.find(log => log.id === 'lin-log');
+  employeeLog.taskId = 'task5';
+  await page.reload();
+  await company('list');
+  await page.locator('[data-action=task-page-next]').click();
+  await page.locator('tr[data-id=later-14]').waitFor();
+  await page.locator('[data-filter=focus]').click();
+  await page.locator('tr[data-id=later-14]').waitFor();
+  assert.equal(await page.locator('.filter-count').innerText(),'1');
+  await page.locator('tr[data-id=later-14] .task-title-button').click();
+  await page.locator('#modal [data-action=pin]').click();
+  await page.getByText('当前筛选没有任务',{exact:true}).waitFor();
+  await close();
+
+  await page.locator('[data-task-view=directory]').click();
+  await page.locator('[data-action=directory-member][data-id=lin]').click();
+  await page.locator('[data-action=task-page-next]').click();
+  await page.locator('tr[data-id=later-14]').waitFor();
+  await page.locator('[data-filter=done]').click();
+  await page.locator('tr[data-id=task5]').waitFor();
+  await page.locator('[data-action=directory-tab][data-id=month]').click();
+  await page.locator('.directory-day-tasks [data-action=task][data-id=task5]').first().waitFor();
+
+  await go('logs');
+  await page.locator('[data-action=log][data-id=lin-log]').click();
+  await page.locator('#modal [data-action=edit-log]').click();
+  assert.equal(await logForm.locator('select[name=taskId]').inputValue(),'task5');
+  await logForm.locator('[name=content]').fill('更新已完成任务的日志');
+  await logForm.getByRole('button',{name:'保存日志'}).click();
+  await page.locator('#modal').waitFor({state:'hidden'});
+  assert.equal(employeeLog.taskId,'task5');
+  await page.locator('[data-action=log][data-id=lin-log]').click();
+  await page.locator('#modal [data-action=edit-log]').click();
+  await logForm.locator('select[name=taskId]').selectOption('');
+  await logForm.getByRole('button',{name:'保存日志'}).click();
+  await page.locator('#modal').waitFor({state:'hidden'});
+  assert.equal(employeeLog.taskId,'');
+  checks.push('精简工作区覆盖后页任务关注与取消、通讯录已完成任务和分页、日志保留与主动解除关联');
   assert.deepEqual(errors,[]);
   console.log(JSON.stringify({passed:true,checks},null,2));
 } finally { await browser.close(); }

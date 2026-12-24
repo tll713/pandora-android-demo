@@ -1,9 +1,11 @@
 package com.pandora.server.crm;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.pandora.server.model.User;
 import com.pandora.server.repository.UserRepository;
 import com.pandora.server.service.OperationLogService;
+import com.pandora.server.service.WriteReceiptService;
 import com.pandora.server.storage.FileStorageService;
 import jakarta.validation.Valid;
 import jakarta.validation.Validator;
@@ -48,19 +50,15 @@ public class CrmController {
     private final UserRepository users;
     private final FileStorageService fileStorage;
     private final HrOnboardingService hrOnboarding;
+    private final WriteReceiptService receipts;
     private final ObjectMapper json;
     private final Validator validator;
-
-    public CrmController(CrmAccessService access, CrmOperationsService operations, CrmFinanceService finance,
-                         CrmStaffService staff, CrmStoreSyncService storeSync, CrmExportService exportService,
-                         CrmExcelImport excel, OperationLogService operationLogService, UserRepository users) {
-        this(access, operations, finance, staff, storeSync, exportService, excel, operationLogService, users, null, null, null, null);
-    }
 
     @Autowired
     public CrmController(CrmAccessService access, CrmOperationsService operations, CrmFinanceService finance,
                          CrmStaffService staff, CrmStoreSyncService storeSync, CrmExportService exportService,
                          CrmExcelImport excel, OperationLogService operationLogService, UserRepository users,
+                         WriteReceiptService receipts,
                          @Autowired(required = false) FileStorageService fileStorage,
                          @Autowired(required = false) HrOnboardingService hrOnboarding,
                          @Autowired(required = false) ObjectMapper json,
@@ -76,6 +74,7 @@ public class CrmController {
         this.users = users;
         this.fileStorage = fileStorage;
         this.hrOnboarding = hrOnboarding;
+        this.receipts = receipts;
         this.json = json;
         this.validator = validator;
     }
@@ -352,12 +351,27 @@ public class CrmController {
     }
 
     @PostMapping("/crm/revenue")
-    public Map<String, String> createRevenue(@AuthenticationPrincipal UserDetails user, @Valid @RequestBody RevenueInput input) {
-        String id = finance.save(actor(user), null, input);
-        String target = input.businessId() != null && !input.businessId().isBlank()
-                ? itemNumber(input.businessId())
-                : (input.sourceType() == RevenueSourceType.MEMBERSHIP_FEE ? "客户会员费" : "其他经营收入");
-        audit(user, "登记营收记录", input.originalRevenueId() == null ? target : input.originalRevenueId(), "状态 " + input.status() + " · 日期 " + input.entryDate());
+    public Map<String, String> createRevenue(@AuthenticationPrincipal UserDetails user, @Valid @RequestBody RevenueInput input,
+                                              @RequestHeader(value = "X-Pandora-Write-Key", required = false) String key) {
+        var actor = actor(user);
+        actor.require(Permission.FINANCE_MANAGE);
+        String reference = CrmFinanceService.validateReferenceNo(input.referenceNo());
+        Map<String, Object> body = json.convertValue(input, new TypeReference<>() {});
+        body.put("referenceNo", reference);
+        body.put("amount", input.amount().stripTrailingZeros().toPlainString());
+
+        // A referenced transaction can also be retried from a fresh form or a legacy client.
+        String operation = reference.isEmpty() ? "crm-revenue" : "crm-revenue-reference";
+        String receiptKey = reference.isEmpty() ? key : WriteReceiptService.hash(json.valueToTree(body).toString()).substring(0, 32);
+        var result = receipts.execute(actor.id(), operation, receiptKey, body,
+                () -> Map.of("id", finance.save(actor, null, input), "created", true));
+        String id = (String) result.get("id");
+        if (Boolean.TRUE.equals(result.get("created"))) {
+            String target = input.businessId() != null && !input.businessId().isBlank()
+                    ? itemNumber(input.businessId())
+                    : (input.sourceType() == RevenueSourceType.MEMBERSHIP_FEE ? "客户会员费" : "其他经营收入");
+            audit(user, "登记营收记录", input.originalRevenueId() == null ? target : input.originalRevenueId(), "状态 " + input.status() + " · 日期 " + input.entryDate());
+        }
         return Map.of("id", id);
     }
 

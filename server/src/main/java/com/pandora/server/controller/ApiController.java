@@ -467,11 +467,14 @@ public class ApiController {
 
     @GetMapping("/calendar/tasks")
     public ResponseEntity<?> calendarTasks(@AuthenticationPrincipal UserDetails ud,
-                                           @RequestParam String from, @RequestParam String to) {
+                                           @RequestParam String from, @RequestParam String to,
+                                           @RequestParam(required = false) String owner) {
         if (ud == null) return ResponseEntity.status(401).body(Map.of("error", "未登录"));
         User user = userRepository.findById(ud.getUsername()).orElseThrow();
+        if (owner != null && !taskService.canViewMemberTasks(user, owner))
+            return ResponseEntity.status(403).body(Map.of("error", "该成员任务不在你的查看范围内"));
         try {
-            List<Task> tasks = taskService.getCalendarTasks(user, LocalDate.parse(from), LocalDate.parse(to));
+            List<Task> tasks = taskService.getCalendarTasks(owner == null ? user.getId() : owner, LocalDate.parse(from), LocalDate.parse(to));
             return ResponseEntity.ok(tasks.stream().map(this::calendarTaskToMap).collect(Collectors.toList()));
         } catch (java.time.DateTimeException | IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", "日期范围无效"));
@@ -506,6 +509,7 @@ public class ApiController {
     @GetMapping("/tasks/search")
     public ResponseEntity<?> searchTasks(@AuthenticationPrincipal UserDetails ud,
                                          @RequestParam(required = false) String scope,
+                                         @RequestParam(required = false) String owner,
                                          @RequestParam(required = false) String status,
                                          @RequestParam(required = false) String priority,
                                          @RequestParam(required = false) String q,
@@ -513,7 +517,9 @@ public class ApiController {
                                          @RequestParam(defaultValue = "20") int size) {
         if (ud == null) return ResponseEntity.status(401).body(Map.of("error", "未登录"));
         User user = userRepository.findById(ud.getUsername()).orElseThrow();
-        return ResponseEntity.ok(taskService.searchTasks(user, scope, status, priority, q, page, size));
+        if (owner != null && !taskService.canViewMemberTasks(user, owner))
+            return ResponseEntity.status(403).body(Map.of("error", "该成员任务不在你的查看范围内"));
+        return ResponseEntity.ok(taskService.searchTasks(user, scope, owner, status, priority, q, page, size));
     }
 
     @GetMapping("/tasks/{id}")

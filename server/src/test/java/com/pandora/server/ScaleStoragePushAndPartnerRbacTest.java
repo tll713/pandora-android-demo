@@ -102,6 +102,7 @@ class ScaleStoragePushAndPartnerRbacTest {
         jdbc.update("DELETE FROM crm_contracts");
         jdbc.update("DELETE FROM crm_permission_grants");
         jdbc.update("DELETE FROM crm_roles");
+        jdbc.update("DELETE FROM pins");
         jdbc.update("DELETE FROM task_owners");
         jdbc.update("DELETE FROM tasks");
         jdbc.update("DELETE FROM users");
@@ -144,7 +145,7 @@ class ScaleStoragePushAndPartnerRbacTest {
             saveTask("t-" + String.format("%02d", i),
                     i == 25 ? "关键冲刺任务" : "日常任务-" + i,
                     emp,
-                    i <= 6 ? day5 : LocalDateTime.of(2026, 12, 10 + (i % 15), 16, 0),
+                    i <= 6 ? day5 : day5.plusDays(i),
                     i == 1 ? Task.Status.DONE : Task.Status.DOING,
                     i <= 6 ? Task.Priority.HIGH : Task.Priority.MEDIUM);
         }
@@ -186,6 +187,43 @@ class ScaleStoragePushAndPartnerRbacTest {
         JsonNode search = json.readTree(searchJson);
         assertEquals(1, search.get("total").asInt());
         assertEquals("t-25", search.get("items").get(0).get("id").asText());
+
+        mvc.perform(post("/api/tasks/t-25/pin").header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/tasks/search?scope=mine&status=focus&q=冲刺&priority=medium")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].id").value("t-25"));
+        mvc.perform(get("/api/tasks/search?scope=mine&status=focus&priority=high")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(0));
+    }
+
+    @Test
+    void memberTaskViewsReturnCompletedTasksAndRespectDirectoryPermissions() throws Exception {
+        User employee = saveUser("emp1", "测试员工", "研发部", User.Role.EMPLOYEE, "13800000001");
+        User lead = saveUser("lead1", "研发团队长", "研发部", User.Role.TEAM_LEAD, "13800000002");
+        LocalDateTime dueAt = LocalDateTime.of(2026, 12, 5, 14, 0);
+        saveTask("finished", "完成的任务", employee, dueAt, Task.Status.DONE, Task.Priority.HIGH);
+        saveTask("pending", "未完成任务", employee, dueAt, Task.Status.TODO, Task.Priority.HIGH);
+        saveTask("shared", "共同任务", lead, dueAt, Task.Status.DONE, Task.Priority.HIGH);
+        jdbc.update("INSERT INTO task_owners (task_id, user_id) VALUES ('shared', ?)", employee.getId());
+
+        String employeeToken = auth.authenticate(employee.getName(), "test-pass-123");
+        String leadToken = auth.authenticate(lead.getName(), "test-pass-123");
+        String search = "/api/tasks/search?status=done&size=1&owner=";
+        String calendar = "/api/calendar/tasks?from=2026-12-05&to=2026-12-05&owner=";
+        for (String token : List.of(employeeToken, leadToken)) {
+            mvc.perform(get(search + employee.getId() + "&page=2").header("Authorization", "Bearer " + token))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(2))
+                    .andExpect(jsonPath("$.totalPages").value(2)).andExpect(jsonPath("$.items[0].id").value("shared"));
+            mvc.perform(get(calendar + employee.getId()).header("Authorization", "Bearer " + token))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$[0].id").value("finished"));
+        }
+        for (String path : List.of(search, calendar)) {
+            mvc.perform(get(path + lead.getId()).header("Authorization", "Bearer " + employeeToken))
+                    .andExpect(status().isForbidden());
+        }
     }
 
     @Test

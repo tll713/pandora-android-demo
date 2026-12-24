@@ -723,6 +723,116 @@ class CompanyOpsOnboardingRbacAndVisibilityTest {
     }
 
     @Test
+    void retryingAReferencedReceiptOrRefundDoesNotChangeLedgerTotals() throws Exception {
+        String endpoint = "/api/crm/revenue";
+        String day = "2026-11-23";
+        var paid = Map.of("entryDate", day, "status", "RECEIVED", "amount", 100,
+                "referenceNo", "RETRY-PAID-01", "description", "测试收款");
+        String receipt = id("POST", endpoint, "co-admin", paid);
+        assertEquals(receipt, id("POST", endpoint, "co-admin", paid));
+
+        var refund = Map.of("entryDate", day, "status", "REFUNDED", "amount", 30,
+                "referenceNo", "RETRY-REFUND-01", "originalRevenueId", receipt, "refundReason", "测试退款");
+        String refundId = id("POST", endpoint, "co-admin", refund);
+        assertEquals(refundId, id("POST", endpoint, "co-admin", refund));
+        req("GET", endpoint + "?from=" + day + "&to=" + day, "co-admin", null)
+                .andExpect(jsonPath("$.entries.length()").value(2))
+                .andExpect(jsonPath("$.totals[0].received").value(100.0))
+                .andExpect(jsonPath("$.totals[0].refunded").value(30.0))
+                .andExpect(jsonPath("$.totals[0].net").value(70.0));
+    }
+
+    @Test
+    void retryingRevenueWithoutReferenceUsesTheSubmissionKey() throws Exception {
+        String endpoint = "/api/crm/revenue";
+        String day = "2026-11-24";
+        String key = UUID.randomUUID().toString().replace("-", "");
+        var paid = new HashMap<>(Map.of("entryDate", day, "status", "RECEIVED", "amount", 100, "description", "测试收款"));
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(post(endpoint).header("Authorization", bearer("co-admin"))
+                            .header("X-Pandora-Write-Key", key).contentType(MediaType.APPLICATION_JSON)
+                            .content(json.writeValueAsBytes(paid)))
+                    .andExpect(status().isOk());
+        }
+        paid.put("amount", 200);
+        mvc.perform(post(endpoint).header("Authorization", bearer("co-admin"))
+                        .header("X-Pandora-Write-Key", key).contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsBytes(paid)))
+                .andExpect(status().isConflict());
+        req("GET", endpoint + "?from=" + day + "&to=" + day, "co-admin", null)
+                .andExpect(jsonPath("$.entries.length()").value(1))
+                .andExpect(jsonPath("$.totals[0].net").value(100.0));
+    }
+
+    @Test
+    void outdatedMallWorkbookCannotUndoRefund() throws Exception {
+        String day = "2026-11-25";
+        byte[] template = req("GET", "/api/crm/store/template", "co-admin", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        String[] order = {"1", "退款导入测试", "", "", "", "", "", "ORD-REFUND-STALE", "测试",
+                "13000000021", "", "TR-REFUND-STALE", "", "", "商品", "100", "100", "已完成", day + " 10:00:00", "已支付"};
+        byte[] outdated = buildSingleOrderWorkbook(template, order);
+        uploadMallWorkbook(outdated).andExpect(status().isOk());
+        order[17] = "已退款";
+        order[19] = "已退款";
+        uploadMallWorkbook(buildSingleOrderWorkbook(template, order)).andExpect(status().isOk());
+        uploadMallWorkbook(outdated).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value(org.hamcrest.Matchers.containsString("支付状态")));
+        req("GET", "/api/crm/revenue?from=" + day + "&to=" + day, "co-admin", null)
+                .andExpect(jsonPath("$.entries[0].status").value("REFUNDED"))
+                .andExpect(jsonPath("$.totals[0].refunded").value(100.0))
+                .andExpect(jsonPath("$.totals[0].net").value(0.0));
+    }
+
+    @Test
+    void partialMallMembershipUpdatePreservesValuesAndOrderCustomer() throws Exception {
+        byte[] template = req("GET", "/api/crm/store/template", "co-admin", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        String[] order = {"1", "会员更新测试", "2027-10-01", "旧备注", "360", "9", "2", "ORD-MEMBER-UPDATE", "测试",
+                "13000000022", "", "TR-MEMBER-UPDATE", "", "", "商品", "100", "100", "已完成", "2026-11-26 10:00:00", "已支付"};
+        uploadMallWorkbook(buildSingleOrderWorkbook(template, order)).andExpect(status().isOk());
+        var membership = db.sql("""
+                SELECT m.id, m.customer_id, m.saved_amount, m.activity_count, m.missed_prize_count, m.notes
+                FROM crm_memberships m JOIN crm_business b ON b.customer_id=m.customer_id
+                JOIN crm_store_order_details d ON d.business_id=b.id WHERE d.order_no='ORD-MEMBER-UPDATE'
+                """);
+        var before = membership.query().singleRow();
+        order[2] = "";
+        order[3] = "新备注";
+        order[4] = order[5] = order[6] = "";
+        order[9] = "13000000023";
+        uploadMallWorkbook(buildSingleOrderWorkbook(template, order)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.membersCreated").value(0)).andExpect(jsonPath("$.membersUpdated").value(1));
+        Map<String, Object> expected = new HashMap<>(before);
+        expected.put("NOTES", "新备注");
+        assertEquals(expected, membership.query().singleRow());
+        assertEquals(1, db.sql("SELECT COUNT(*) FROM crm_customers WHERE name='会员更新测试'").query(Integer.class).single());
+        assertEquals(order[9], db.sql("SELECT phone FROM crm_store_order_details WHERE order_no='ORD-MEMBER-UPDATE'")
+                .query(String.class).single());
+
+        db.sql("INSERT INTO crm_customers(id,name,type,phone,phone_normalized) VALUES ('co-other-phone','其他客户','PERSON',?,?)")
+                .params("13000000024", "13000000024").update();
+        order[9] = "13000000024";
+        uploadMallWorkbook(buildSingleOrderWorkbook(template, order)).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value(org.hamcrest.Matchers.containsString("手机号")));
+        assertEquals(expected, membership.query().singleRow());
+
+        order[9] = "13000000023";
+        order[4] = order[5] = order[6] = "0";
+        uploadMallWorkbook(buildSingleOrderWorkbook(template, order)).andExpect(status().isOk());
+        var cleared = membership.query().singleRow();
+        assertEquals("0.00", cleared.get("SAVED_AMOUNT").toString());
+        assertEquals(0, cleared.get("ACTIVITY_COUNT"));
+        assertEquals(0, cleared.get("MISSED_PRIZE_COUNT"));
+    }
+
+    private ResultActions uploadMallWorkbook(byte[] workbook) throws Exception {
+        return mvc.perform(multipart("/api/crm/store/import-excel")
+                .file(new MockMultipartFile("file", "orders.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", workbook))
+                .header("Authorization", bearer("co-admin")));
+    }
+
+    @Test
     void explicitGrantDeltaPreservesOtherPagesAndRevocationIsFinal() throws Exception {
         createSeedUser("co-pages", "分页", "市场一部", User.Role.EMPLOYEE, "13910000086", "110101198801010086");
         for (int i = 0; i < 102; i++) {

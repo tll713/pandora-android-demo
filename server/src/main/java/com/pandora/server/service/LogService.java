@@ -125,12 +125,11 @@ public class LogService {
 
         String taskId = values.containsKey("taskId") ? (String) values.get("taskId")
                 : existing != null ? existing.getTaskId() : "";
-        if (taskId != null && !taskId.isEmpty()) {
+        if (taskId == null) taskId = "";
+        if (!taskId.isEmpty() && (existing == null || !taskId.equals(existing.getTaskId()))) {
             Task task = taskService.getTask(taskId);
             if (task == null || !taskService.canSeeTask(author, task))
                 throw new IllegalArgumentException("不能关联无权查看的任务");
-        } else {
-            taskId = "";
         }
         String tagId = values.containsKey("tagId") ? (String) values.get("tagId")
                 : existing != null ? existing.getTagId() : null;
