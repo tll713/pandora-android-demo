@@ -115,9 +115,11 @@ class CompanyOpsOnboardingRbacAndVisibilityTest {
     void setupAccounts() throws Exception {
         db.sql("""
                 CREATE TABLE IF NOT EXISTS write_receipts (
-                    receipt_key VARCHAR(64) PRIMARY KEY, body_hash VARCHAR(64) NOT NULL, resource_id VARCHAR(60)
+                    receipt_key VARCHAR(64) PRIMARY KEY, body_hash VARCHAR(64) NOT NULL, resource_id VARCHAR(60),
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )
                 """).update();
+        db.sql("ALTER TABLE write_receipts ADD COLUMN IF NOT EXISTS created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP").update();
         createSeedUser("co-founder", "创始人甲", "管理中心", User.Role.FOUNDER, "13910000001", "110101198501010011");
         createSeedUser("co-admin", "管理员甲", "管理中心", User.Role.ADMIN, "13910000002", "110101198601010012");
         createSeedUser("co-partner", "合伙人甲", "战略发展部", User.Role.PARTNER, "13910000003", "110101198701010013");
@@ -942,6 +944,520 @@ class CompanyOpsOnboardingRbacAndVisibilityTest {
                 .andExpect(status().isForbidden());
         req("POST", APP + "/mall-orders/query", "co-basic", Map.of("paymentStatus", "RECEIVED"))
                 .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void mallOnlyAndMixedScopeDoNotLeakCustomerPiiOrServiceItems() throws Exception {
+        createSeedUser("co-p0-mall", "商城专员甲", "物流中心", User.Role.EMPLOYEE, "13910000801", "110101199101010801");
+        createSeedUser("co-p0-mixed", "混合运营甲", "市场一部", User.Role.EMPLOYEE, "13910000102", "110101199101010102");
+        grantGlobal("co-p0-mall", List.of(
+                Map.of("permission", "MALL_ORDER_VIEW", "dataScope", "ALL")
+        ));
+        grantGlobal("co-p0-mixed", List.of(
+                Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "ASSIGNED"),
+                Map.of("permission", "SERVICE_ITEM_MANAGE", "dataScope", "ASSIGNED"),
+                Map.of("permission", "MALL_ORDER_VIEW", "dataScope", "ALL"),
+                Map.of("permission", "REBATE_AMOUNT_VIEW", "dataScope", "ALL")
+        ));
+
+        byte[] template = req("GET", APP + "/store/template", "co-founder", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        byte[] mallImport = buildSingleOrderWorkbook(template,
+                "1", "P0普通客户张三丰", today.plusMonths(3).toString(), "绝密会员私人备注P0",
+                "120.00", "3", "1",
+                "ORD-P0-ISOL-1", "收货人甲", "13766660101", "上海市静安区1号",
+                "TR-P0-ISOL-1", "顺丰速运", "SF010101", "普通商城礼盒",
+                "200.00", "180.00", "已完成", today + " 11:00:00", "已支付");
+        mvc.perform(multipart("/api/crm/store/import-excel")
+                        .file(new MockMultipartFile("file", "p0-isol.xlsx",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", mallImport))
+                        .header("Authorization", bearer("co-founder")))
+                .andExpect(status().isOk());
+
+        JsonNode custNode = json.readTree(req("POST", APP + "/customers/query", "co-founder",
+                Map.of("keyword", "P0普通客户张三丰", "page", 1, "size", 10))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8));
+        String customerId = custNode.get("items").get(0).get("id").asText();
+
+        String banquetId = id("POST", APP + "/service-items", "co-founder", Map.of(
+                "customerId", customerId, "kind", "PRIVATE_BANQUET", "title", "P0隔离客户私宴",
+                "businessDate", today.toString(), "status", "PLANNED", "participants", List.of(), "notes", "不应泄露"));
+
+        // 1. MALL_ORDER_VIEW(ALL)-only user cannot see or search customerName, cannot see service item, and gets blank memberNotes on export
+        JsonNode mallRes = json.readTree(req("POST", APP + "/mall-orders/query", "co-p0-mall",
+                Map.of("keyword", "ORD-P0-ISOL-1", "page", 1, "size", 10))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8));
+        assertEquals(1, mallRes.get("items").size());
+        assertTrue(mallRes.get("items").get(0).get("customerName").isNull());
+
+        req("POST", APP + "/mall-orders/query", "co-p0-mall",
+                Map.of("keyword", "P0普通客户张三丰", "page", 1, "size", 10))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items.length()").value(0));
+
+        String bizLegacyApp = req("GET", APP + "/business", "co-p0-mall", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertFalse(bizLegacyApp.contains(banquetId));
+        assertFalse(bizLegacyApp.contains("P0普通客户张三丰"));
+
+        String bizQueryLegacy = req("POST", APP + "/business/query", "co-p0-mall",
+                Map.of("keyword", "P0隔离客户私宴", "page", 1, "size", 10))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertFalse(bizQueryLegacy.contains(banquetId));
+
+        String webSummary = req("GET", "/api/crm/summary/business", "co-p0-mall", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertFalse(webSummary.contains(banquetId));
+
+        byte[] mallExport = req("GET", APP + "/export", "co-p0-mall", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        try (var wb = new XSSFWorkbook(new ByteArrayInputStream(mallExport))) {
+            assertNull(wb.getSheet("服务事项"));
+            Sheet ms = wb.getSheet("线上商城订单");
+            Row header = ms.getRow(0);
+            int userCol = -1, notesCol = -1, orderCol = -1;
+            for (int c = 0; c < header.getLastCellNum(); c++) {
+                String h = header.getCell(c).getStringCellValue();
+                if ("用户名称".equals(h)) userCol = c;
+                if ("会员备注".equals(h)) notesCol = c;
+                if ("订单编号".equals(h)) orderCol = c;
+            }
+            boolean found = false;
+            for (int r = 1; r <= ms.getLastRowNum(); r++) {
+                Row row = ms.getRow(r);
+                if (row != null && "ORD-P0-ISOL-1".equals(row.getCell(orderCol).getStringCellValue())) {
+                    found = true;
+                    assertEquals("受保护客户", row.getCell(userCol).getStringCellValue());
+                    assertEquals("", row.getCell(notesCol).getStringCellValue());
+                }
+            }
+            assertTrue(found);
+        }
+
+        // 2. Mixed user: CUSTOMER_MANAGE(ASSIGNED) + SERVICE_ITEM_MANAGE(ASSIGNED) + MALL_ORDER_VIEW(ALL)
+        String mixedItems = req("POST", APP + "/service-items/query", "co-p0-mixed",
+                Map.of("keyword", "P0隔离客户私宴", "page", 1, "size", 10))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertFalse(mixedItems.contains(banquetId));
+
+        String mixedItemsList = req("GET", APP + "/service-items", "co-p0-mixed", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertFalse(mixedItemsList.contains(banquetId));
+
+        String metrics = req("GET", "/api/crm/overview/member-metrics?page=1&size=50", "co-p0-mixed", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertFalse(metrics.contains(customerId));
+    }
+
+    @Test
+    void confidentialIsolationAcrossServiceItemsMallOrdersRemindersOnboardingAndFinance() throws Exception {
+        createSeedUser("co-p0-mall2", "商城无密甲", "物流中心", User.Role.EMPLOYEE, "13910000103", "110101199101010103");
+        createSeedUser("co-p0-fin-dept", "部门财务甲", "市场一部", User.Role.EMPLOYEE, "13910000104", "110101199101010104");
+        createSeedUser("co-p0-conf-mgr", "机密客户专员", "市场一部", User.Role.EMPLOYEE, "13910000105", "110101199101010105");
+        createSeedUser("co-p0-fin-all", "全司财务甲", "财务中心", User.Role.EMPLOYEE, "13910000106", "110101199101010106");
+        grantGlobal("co-p0-mall2", List.of(Map.of("permission", "MALL_ORDER_VIEW", "dataScope", "ALL")));
+        grantGlobal("co-p0-fin-dept", List.of(Map.of("permission", "FINANCE_VIEW", "dataScope", "DEPARTMENT")));
+        grantGlobal("co-p0-fin-all", List.of(Map.of("permission", "FINANCE_VIEW", "dataScope", "ALL")));
+        grantGlobal("co-p0-conf-mgr", List.of(
+                Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "DEPARTMENT"),
+                Map.of("permission", "CONFIDENTIAL_CUSTOMER_VIEW", "dataScope", "ALL")
+        ));
+
+        // Seed CONFIDENTIAL customer in 市场一部
+        String confCustId = id("POST", APP + "/customers", "co-founder", Map.of(
+                "name", "P0机密核心客户", "type", "COMPANY", "tier", "CONFIDENTIAL",
+                "department", "市场一部", "phone", "13766660199"));
+        // Membership expiring in 10 days
+        id("POST", APP + "/customers/" + confCustId + "/memberships", "co-founder", Map.of(
+                "kind", "MALL", "tier", "尊享黑卡", "startsOn", today.minusMonths(1).toString(),
+                "endsOn", today.plusDays(10).toString(), "active", true));
+        // Service item linked to CONFIDENTIAL customer in 市场一部
+        String confItemId = id("POST", APP + "/service-items", "co-founder", Map.of(
+                "customerId", confCustId, "kind", "PRIVATE_BANQUET", "title", "P0机密闭门私宴",
+                "businessDate", today.toString(), "status", "PLANNED", "department", "市场一部",
+                "participants", List.of(), "notes", "机密详情"));
+        // Mall order linked to CONFIDENTIAL customer via 20-col import
+        byte[] template = req("GET", APP + "/store/template", "co-founder", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        byte[] confImport = buildSingleOrderWorkbook(template,
+                "1", "P0机密核心客户", today.plusDays(10).toString(), "机密订单备注",
+                "0.00", "0", "0",
+                "ORD-P0-CONF-1", "机密收货人", "13766660199", "秘密地址1号",
+                "TR-P0-CONF-1", "顺丰速运", "SF999111", "机密专属商品",
+                "1000.00", "900.00", "已完成", today + " 12:00:00", "已支付");
+        mvc.perform(multipart("/api/crm/store/import-excel")
+                        .file(new MockMultipartFile("file", "p0-conf.xlsx",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", confImport))
+                        .header("Authorization", bearer("co-founder")))
+                .andExpect(status().isOk());
+        JsonNode confOrderNode = json.readTree(req("POST", APP + "/mall-orders/query", "co-founder",
+                Map.of("keyword", "ORD-P0-CONF-1", "page", 1, "size", 10))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8));
+        String confOrderId = confOrderNode.get("items").get(0).get("id").asText();
+
+        // Revenue entry linked to confidential service item
+        String confRevId = id("POST", "/api/crm/revenue", "co-founder", Map.of(
+                "sourceType", "SERVICE_ITEM", "businessId", confItemId, "entryDate", today.toString(),
+                "amount", "8888.00", "status", "RECEIVED", "referenceNo", "REV-P0-CONF-1"));
+
+        // 1. Same-dept user with SERVICE_ITEM_MANAGE(DEPARTMENT) and NO CONFIDENTIAL_CUSTOMER_VIEW cannot see/edit/delete
+        String deptItems = req("POST", APP + "/service-items/query", "co-dept-a",
+                Map.of("keyword", "P0机密", "page", 1, "size", 10))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertFalse(deptItems.contains(confItemId));
+        req("GET", APP + "/service-items/" + confItemId, "co-dept-a", null).andExpect(status().isNotFound());
+        req("PUT", APP + "/service-items/" + confItemId, "co-dept-a", Map.of(
+                "customerId", confCustId, "kind", "PRIVATE_BANQUET", "title", "篡改",
+                "businessDate", today.toString(), "status", "PLANNED", "participants", List.of()))
+                .andExpect(status().isNotFound());
+        req("DELETE", APP + "/service-items/" + confItemId, "co-dept-a", null).andExpect(status().isNotFound());
+
+        // 2. MALL_ORDER_VIEW(ALL) user without CONFIDENTIAL_CUSTOMER_VIEW cannot see confidential mall order
+        req("POST", APP + "/mall-orders/query", "co-p0-mall2",
+                Map.of("keyword", "ORD-P0-CONF-1", "page", 1, "size", 10))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items.length()").value(0));
+        req("GET", APP + "/mall-orders/" + confOrderId, "co-p0-mall2", null).andExpect(status().isNotFound());
+        String summaryMall2 = req("GET", "/api/crm/summary/business", "co-p0-mall2", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertFalse(summaryMall2.contains(confOrderId));
+        byte[] exportMall2 = req("GET", APP + "/export", "co-p0-mall2", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        try (var wb = new XSSFWorkbook(new ByteArrayInputStream(exportMall2))) {
+            Sheet ms = wb.getSheet("线上商城订单");
+            for (int r = 1; r <= ms.getLastRowNum(); r++) {
+                Row row = ms.getRow(r);
+                if (row != null) {
+                    for (int c = 0; c < row.getLastCellNum(); c++) {
+                        if (row.getCell(c) != null) {
+                            assertNotEquals("ORD-P0-CONF-1", row.getCell(c).toString());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Confidential membership expiry reminder goes to admin/founder and CONFIDENTIAL_CUSTOMER_VIEW holder only
+        db.sql("DELETE FROM workspace_notifications WHERE target_id = ?").param(confCustId).update();
+        db.sql("DELETE FROM crm_membership_reminders WHERE membership_id IN (SELECT id FROM crm_memberships WHERE customer_id = ?)")
+                .param(confCustId).update();
+        // Trigger via Spring bean looked up cleanly
+        remindMemberships();
+        List<String> notified = db.sql("SELECT recipient_id FROM workspace_notifications WHERE target_id = ?")
+                .param(confCustId).query(String.class).list();
+        assertTrue(notified.contains("co-admin"));
+        assertTrue(notified.contains("co-founder"));
+        assertTrue(notified.contains("co-p0-conf-mgr"));
+        assertFalse(notified.contains("co-dept-a"));
+
+        // 4. Non-global HR without CUSTOMER_MANAGE cannot assign customerIds (including confidential) on onboarding
+        long filesBefore = countStoredFiles();
+        Map<String, Object> hrOnboardPayload = new LinkedHashMap<>();
+        hrOnboardPayload.put("name", "越权入职测试");
+        hrOnboardPayload.put("phone", "13899000199");
+        hrOnboardPayload.put("gender", "女");
+        hrOnboardPayload.put("idNumber", "110101199901010199");
+        hrOnboardPayload.put("department", "市场一部");
+        hrOnboardPayload.put("role", "EMPLOYEE");
+        hrOnboardPayload.put("positionName", "运营专员");
+        hrOnboardPayload.put("hiredOn", today.toString());
+        hrOnboardPayload.put("contractType", "LABOR");
+        hrOnboardPayload.put("contractTitle", "劳动合同-越权");
+        hrOnboardPayload.put("startsOn", today.toString());
+        hrOnboardPayload.put("indefinite", true);
+        hrOnboardPayload.put("customerIds", List.of(confCustId));
+        mvc.perform(multipart("/api/hr/onboarding")
+                        .file(new MockMultipartFile("contractFile", "conf.pdf", "application/pdf", validPdf))
+                        .part(new org.springframework.mock.web.MockPart("payload", json.writeValueAsBytes(hrOnboardPayload)))
+                        .header("Authorization", bearer("co-hr")))
+                .andExpect(status().isForbidden());
+        assertEquals(0L, countUsersByPhone("13899000199"));
+        assertEquals(filesBefore, countStoredFiles());
+
+        // 5. Non-global FINANCE_VIEW(DEPARTMENT) hides confidential revenue; ALL finance retains full ledger
+        String deptFin = req("GET", "/api/crm/revenue?from=" + today + "&to=" + today, "co-p0-fin-dept", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertFalse(deptFin.contains(confRevId));
+        assertFalse(deptFin.contains("REV-P0-CONF-1"));
+        String allFin = req("GET", "/api/crm/revenue?from=" + today + "&to=" + today, "co-p0-fin-all", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertTrue(allFin.contains(confRevId));
+        assertFalse(allFin.contains("P0机密核心客户"));
+    }
+
+    @Test
+    void ordinaryHrCannotModifySelfOrToggleAccountEnabled() throws Exception {
+        createSeedUser("co-p0-hr-target", "人事目标甲", "人力行政部", User.Role.EMPLOYEE, "13910000107", "110101199101010107");
+
+        // Self-modification / self-promotion rejected with 403
+        req("PUT", "/api/hr/users/co-hr", "co-hr", Map.of(
+                "name", "人事专员甲", "phone", "13910000004", "gender", "女",
+                "department", "人力行政部", "role", "TEAM_LEAD", "enabled", true))
+                .andExpect(status().isForbidden());
+        assertEquals(User.Role.EMPLOYEE, users.findById("co-hr").orElseThrow().getRole());
+
+        // Non-global HR cannot disable an enabled member via updateMember
+        req("PUT", "/api/hr/users/co-p0-hr-target", "co-hr", Map.of(
+                "name", "人事目标甲", "phone", "13910000107", "gender", "女",
+                "department", "人力行政部", "role", "EMPLOYEE", "enabled", false))
+                .andExpect(status().isForbidden());
+        assertTrue(users.findById("co-p0-hr-target").orElseThrow().isEnabled());
+
+        // Disable via admin offboard, then HR cannot re-enable
+        req("POST", "/api/hr/users/co-p0-hr-target/offboard", "co-admin", Map.of()).andExpect(status().isOk());
+        assertFalse(users.findById("co-p0-hr-target").orElseThrow().isEnabled());
+
+        req("PUT", "/api/hr/users/co-p0-hr-target", "co-hr", Map.of(
+                "name", "人事目标甲", "phone", "13910000107", "gender", "女",
+                "department", "人力行政部", "role", "EMPLOYEE", "enabled", true))
+                .andExpect(status().isForbidden());
+        assertFalse(users.findById("co-p0-hr-target").orElseThrow().isEnabled());
+
+        // Admin can still re-enable disabled member
+        req("PUT", "/api/hr/users/co-p0-hr-target", "co-admin", Map.of(
+                "name", "人事目标甲", "phone", "13910000107", "gender", "女",
+                "department", "人力行政部", "role", "EMPLOYEE", "enabled", true))
+                .andExpect(status().isOk());
+        assertTrue(users.findById("co-p0-hr-target").orElseThrow().isEnabled());
+    }
+
+    @Test
+    void financeDeleteAllowsRecreateAndSameReferenceWithDistinctWriteKeys() throws Exception {
+        String key1 = "1".repeat(32);
+        String key2 = "2".repeat(32);
+        String firstRes = mvc.perform(post("/api/crm/revenue")
+                        .header("Authorization", bearer("co-admin"))
+                        .header("X-Pandora-Write-Key", key1)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsBytes(Map.of(
+                                "sourceType", "OTHER", "entryDate", today.toString(),
+                                "amount", "500.00", "status", "PENDING",
+                                "referenceNo", "REF-P1-5A", "description", "待收活动定金"))))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        String firstId = json.readTree(firstRes).get("id").asText();
+        req("DELETE", "/api/crm/revenue/" + firstId, "co-admin", null).andExpect(status().isNoContent());
+
+        String secondRes = mvc.perform(post("/api/crm/revenue")
+                        .header("Authorization", bearer("co-admin"))
+                        .header("X-Pandora-Write-Key", key2)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsBytes(Map.of(
+                                "sourceType", "OTHER", "entryDate", today.toString(),
+                                "amount", "500.00", "status", "PENDING",
+                                "referenceNo", "REF-P1-5A", "description", "待收活动定金"))))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        String secondId = json.readTree(secondRes).get("id").asText();
+        assertNotEquals(firstId, secondId);
+        assertEquals(1L, db.sql("SELECT COUNT(*) FROM crm_revenue WHERE id=?").param(secondId).query(Long.class).single());
+
+        String paidId = id("POST", "/api/crm/revenue", "co-admin", Map.of(
+                "sourceType", "OTHER", "entryDate", today.toString(),
+                "amount", "100.00", "status", "RECEIVED",
+                "referenceNo", "PAID-P1-5", "description", "原已收款"));
+        String key3 = "3".repeat(32);
+        String key4 = "4".repeat(32);
+        Map<String, Object> refundBody = Map.of(
+                "sourceType", "OTHER", "entryDate", today.toString(),
+                "amount", "30.00", "status", "REFUNDED",
+                "referenceNo", "BATCH-REF-1", "originalRevenueId", paidId, "refundReason", "部分退款");
+        String refund1 = json.readTree(mvc.perform(post("/api/crm/revenue")
+                        .header("Authorization", bearer("co-admin"))
+                        .header("X-Pandora-Write-Key", key3)
+                        .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(refundBody)))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8)).get("id").asText();
+        String refund1Retry = json.readTree(mvc.perform(post("/api/crm/revenue")
+                        .header("Authorization", bearer("co-admin"))
+                        .header("X-Pandora-Write-Key", key3)
+                        .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(refundBody)))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8)).get("id").asText();
+        String refund2 = json.readTree(mvc.perform(post("/api/crm/revenue")
+                        .header("Authorization", bearer("co-admin"))
+                        .header("X-Pandora-Write-Key", key4)
+                        .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(refundBody)))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8)).get("id").asText();
+        assertEquals(refund1, refund1Retry);
+        assertNotEquals(refund1, refund2);
+        assertEquals(new java.math.BigDecimal("60.00"), db.sql("SELECT SUM(amount) FROM crm_revenue WHERE original_revenue_id=?")
+                .param(paidId).query(java.math.BigDecimal.class).single());
+    }
+
+    @Test
+    void financeChoicesAndSaveRespectScopeAndZeroPii() throws Exception {
+        createSeedUser("co-p1-fin-dept", "部门财务甲", "市场一部", User.Role.EMPLOYEE, "13910000901", "110101199201010901");
+        grantGlobal("co-p1-fin-dept", List.of(Map.of("permission", "FINANCE_MANAGE", "dataScope", "DEPARTMENT")));
+
+        String custDept1 = id("POST", APP + "/customers", "co-admin", Map.of(
+                "name", "市场部普通客A", "type", "PERSON", "tier", "NORMAL", "department", "市场一部", "phone", "13790000901"));
+        String custDept2 = id("POST", APP + "/customers", "co-admin", Map.of(
+                "name", "市场部普通客B", "type", "PERSON", "tier", "NORMAL", "department", "市场一部", "phone", "13790000902"));
+        String custOther = id("POST", APP + "/customers", "co-admin", Map.of(
+                "name", "二部普通客", "type", "PERSON", "tier", "NORMAL", "department", "市场二部", "phone", "13790000903"));
+        String custConf = id("POST", APP + "/customers", "co-admin", Map.of(
+                "name", "一部机密客", "type", "PERSON", "tier", "CONFIDENTIAL", "department", "市场一部", "phone", "13790000904"));
+
+        String bizDept = id("POST", APP + "/service-items", "co-admin", Map.of(
+                "customerId", custDept1, "kind", "SALON", "title", "机密标题不应出现在Web",
+                "businessDate", today.toString(), "status", "PLANNED", "department", "市场一部", "participants", List.of()));
+        String bizOther = id("POST", APP + "/service-items", "co-admin", Map.of(
+                "customerId", custOther, "kind", "SALON", "title", "二部事项",
+                "businessDate", today.toString(), "status", "PLANNED", "department", "市场二部", "participants", List.of()));
+        String bizConf = id("POST", APP + "/service-items", "co-admin", Map.of(
+                "customerId", custConf, "kind", "SALON", "title", "机密客户事项",
+                "businessDate", today.toString(), "status", "PLANNED", "department", "市场一部", "participants", List.of()));
+
+        JsonNode choices = json.readTree(req("GET", "/api/crm/revenue/business", "co-p1-fin-dept", null)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8));
+        Set<String> ids = new HashSet<>();
+        for (JsonNode item : choices) {
+            ids.add(item.get("id").asText());
+            assertTrue(item.path("title").isNull() || item.path("title").isMissingNode());
+        }
+        assertTrue(ids.contains(bizDept));
+        assertFalse(ids.contains(bizOther));
+        assertFalse(ids.contains(bizConf));
+
+        req("POST", "/api/crm/revenue", "co-p1-fin-dept", Map.of(
+                "sourceType", "OTHER", "entryDate", today.toString(), "amount", "10.00",
+                "status", "PENDING", "description", "无全局权越权")).andExpect(status().isForbidden());
+        req("POST", "/api/crm/revenue", "co-p1-fin-dept", Map.of(
+                "sourceType", "SERVICE_ITEM", "businessId", bizOther, "entryDate", today.toString(),
+                "amount", "10.00", "status", "PENDING")).andExpect(status().isNotFound());
+        req("POST", "/api/crm/revenue", "co-p1-fin-dept", Map.of(
+                "sourceType", "SERVICE_ITEM", "businessId", bizConf, "entryDate", today.toString(),
+                "amount", "10.00", "status", "PENDING")).andExpect(status().isNotFound());
+        req("POST", "/api/crm/revenue", "co-p1-fin-dept", Map.of(
+                "sourceType", "SERVICE_ITEM", "businessId", bizDept, "entryDate", today.toString(),
+                "amount", "10.00", "status", "PENDING")).andExpect(status().isOk());
+        req("POST", "/api/crm/revenue", "co-p1-fin-dept", Map.of(
+                "sourceType", "MEMBERSHIP_FEE", "customerId", custOther, "entryDate", today.toString(),
+                "amount", "100.00", "status", "PENDING")).andExpect(status().isNotFound());
+
+        String feeId = id("POST", "/api/crm/revenue", "co-p1-fin-dept", Map.of(
+                "sourceType", "MEMBERSHIP_FEE", "customerId", custDept1, "entryDate", today.toString(),
+                "amount", "100.00", "status", "PENDING"));
+        req("PUT", "/api/crm/revenue/" + feeId, "co-p1-fin-dept", Map.of(
+                "sourceType", "MEMBERSHIP_FEE", "customerId", custDept2, "entryDate", today.toString(),
+                "amount", "100.00", "status", "PENDING")).andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void rebateScopeAppliesPerRowAndSaveMembershipHandlesNullDatesAndGuardsFields() throws Exception {
+        createSeedUser("co-p1-mixed", "局部返还员", "市场一部", User.Role.EMPLOYEE, "13910000902", "110101199201010902");
+        grantGlobal("co-p1-mixed", List.of(
+                Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "ALL"),
+                Map.of("permission", "MALL_ORDER_VIEW", "dataScope", "ALL"),
+                Map.of("permission", "REBATE_AMOUNT_VIEW", "dataScope", "ASSIGNED")
+        ));
+
+        String custGranted = id("POST", APP + "/customers", "co-admin", Map.of(
+                "name", "已授权返还客", "type", "PERSON", "tier", "NORMAL", "department", "市场一部", "phone", "13790000911"));
+        String custOther = id("POST", APP + "/customers", "co-admin", Map.of(
+                "name", "未授权返还客", "type", "PERSON", "tier", "NORMAL", "department", "市场二部", "phone", "13790000912"));
+        req("PUT", "/api/crm/permissions/co-p1-mixed", "co-admin", Map.of(
+                "grants", List.of(
+                        Map.of("permission", "CUSTOMER_MANAGE", "dataScope", "ALL"),
+                        Map.of("permission", "MALL_ORDER_VIEW", "dataScope", "ALL"),
+                        Map.of("permission", "REBATE_AMOUNT_VIEW", "dataScope", "ASSIGNED")),
+                "addCustomerIds", List.of(custGranted))).andExpect(status().isOk());
+
+        String mGranted = id("POST", APP + "/customers/" + custGranted + "/memberships", "co-founder", Map.of(
+                "kind", "MALL", "tier", "金卡", "startsOn", today.toString(), "endsOn", today.plusMonths(6).toString(),
+                "active", true, "savedAmount", "88.00", "activityCount", 5, "missedPrizeCount", 2));
+        String mOther = id("POST", APP + "/customers/" + custOther + "/memberships", "co-founder", Map.of(
+                "kind", "MALL", "tier", "金卡", "startsOn", today.toString(), "endsOn", today.plusMonths(6).toString(),
+                "active", true, "savedAmount", "199.00", "activityCount", 9, "missedPrizeCount", 4));
+
+        String ordGranted = "ord-p1-granted";
+        String ordOther = "ord-p1-other";
+        db.sql("INSERT INTO crm_business (id, customer_id, kind, title, business_date, status, department, notes) VALUES (?, ?, 'MALL_ORDER', '授权订单', ?, 'COMPLETED', '市场一部', '')")
+                .params(ordGranted, custGranted, today).update();
+        db.sql("INSERT INTO crm_business (id, customer_id, kind, title, business_date, status, department, notes) VALUES (?, ?, 'MALL_ORDER', '未授权订单', ?, 'COMPLETED', '市场二部', '')")
+                .params(ordOther, custOther, today).update();
+        db.sql("INSERT INTO crm_store_order_details (business_id, order_no, order_amount, paid_amount, payment_status_raw, ordered_at) VALUES (?, 'P1-NO-G', 100.00, 88.00, '已支付', CURRENT_TIMESTAMP)")
+                .param(ordGranted).update();
+        db.sql("INSERT INTO crm_store_order_details (business_id, order_no, order_amount, paid_amount, payment_status_raw, ordered_at) VALUES (?, 'P1-NO-O', 300.00, 266.00, '已支付', CURRENT_TIMESTAMP)")
+                .param(ordOther).update();
+        db.sql("INSERT INTO crm_revenue (id, business_id, source_type, customer_id, entry_date, amount, status, reference_no) VALUES (?, ?, 'MALL_ORDER', ?, ?, 88.00, 'RECEIVED', 'P1-REV-G')")
+                .params("rev-p1-g", ordGranted, custGranted, today).update();
+        db.sql("INSERT INTO crm_revenue (id, business_id, source_type, customer_id, entry_date, amount, status, reference_no) VALUES (?, ?, 'MALL_ORDER', ?, ?, 266.00, 'RECEIVED', 'P1-REV-O')")
+                .params("rev-p1-o", ordOther, custOther, today).update();
+
+        var mixed = crmOperations.getClass();
+        var mixedActor = accessService.actor("co-p1-mixed");
+
+        var grantedDetail = crmOperations.customerDetail(mixedActor, custGranted);
+        assertEquals(new java.math.BigDecimal("88.00"), grantedDetail.memberships().getFirst().savedAmount());
+        assertNull(grantedDetail.memberships().getFirst().activityCount());
+        assertEquals(new java.math.BigDecimal("88.00"), grantedDetail.stats().receivedTotal());
+
+        var otherDetail = crmOperations.customerDetail(mixedActor, custOther);
+        assertNull(otherDetail.memberships().getFirst().savedAmount());
+        assertNull(otherDetail.stats().receivedTotal());
+
+        var summaries = crmOperations.mallOrderSummariesPage(mixedActor, 1, 50, "P1-NO-", null, null, null).items();
+        var sumG = summaries.stream().filter(i -> i.id().equals(ordGranted)).findFirst().orElseThrow();
+        var sumO = summaries.stream().filter(i -> i.id().equals(ordOther)).findFirst().orElseThrow();
+        assertEquals(new java.math.BigDecimal("88.00"), sumG.storeOrder().paidAmount());
+        assertNull(sumO.storeOrder().paidAmount());
+
+        assertFalse(crmOperations.businessDetail(mixedActor, ordGranted).payments().isEmpty());
+        assertTrue(crmOperations.businessDetail(mixedActor, ordOther).payments().isEmpty());
+        assertNull(crmOperations.businessDetail(mixedActor, ordOther).storeOrder().paidAmount());
+
+        var filtered = crmOperations.mallOrdersPage(mixedActor, new com.pandora.server.crm.CrmData.MallOrderQueryInput(
+                1, 50, "P1-NO-", null, com.pandora.server.crm.CrmData.RevenueStatus.RECEIVED, null, null)).items();
+        assertEquals(List.of(ordGranted), filtered.stream().map(com.pandora.server.crm.CrmData.Business::id).toList());
+
+        var metrics = crmOperations.memberMetricsOverview(mixedActor, 1, 200, null, null);
+        var mItemG = metrics.page().items().stream().filter(i -> i.customerId().equals(custGranted)).findFirst().orElseThrow();
+        var mItemO = metrics.page().items().stream().filter(i -> i.customerId().equals(custOther)).findFirst().orElseThrow();
+        assertEquals(new java.math.BigDecimal("88.00"), mItemG.savedAmount());
+        assertNull(mItemO.savedAmount());
+
+        var exported = crmOperations.appMallOrdersForExport(mixedActor);
+        var expG = exported.stream().filter(r -> "P1-NO-G".equals(r.orderNo())).findFirst().orElseThrow();
+        var expO = exported.stream().filter(r -> "P1-NO-O".equals(r.orderNo())).findFirst().orElseThrow();
+        assertEquals(new java.math.BigDecimal("88.00"), expG.paidAmount());
+        assertNull(expO.paidAmount());
+        assertNull(expO.memberSavedAmount());
+
+        // Null dates update does not NPE 500; unauthorized user preserves existing metrics on null and gets 403 on tamper
+        Map<String, Object> nullDateUpdate = new LinkedHashMap<>();
+        nullDateUpdate.put("kind", "MALL");
+        nullDateUpdate.put("tier", "金卡更新");
+        nullDateUpdate.put("startsOn", null);
+        nullDateUpdate.put("endsOn", null);
+        nullDateUpdate.put("active", true);
+        req("PUT", APP + "/customers/" + custOther + "/memberships/" + mOther, "co-p1-mixed", nullDateUpdate)
+                .andExpect(status().isOk());
+        assertEquals(new java.math.BigDecimal("199.00"), db.sql("SELECT saved_amount FROM crm_memberships WHERE id=?")
+                .param(mOther).query(java.math.BigDecimal.class).single());
+        assertEquals(9, db.sql("SELECT activity_count FROM crm_memberships WHERE id=?")
+                .param(mOther).query(Integer.class).single());
+
+        Map<String, Object> tamperRebate = new LinkedHashMap<>(nullDateUpdate);
+        tamperRebate.put("savedAmount", "1.00");
+        req("PUT", APP + "/customers/" + custOther + "/memberships/" + mOther, "co-p1-mixed", tamperRebate)
+                .andExpect(status().isForbidden());
+
+        Map<String, Object> tamperLottery = new LinkedHashMap<>(nullDateUpdate);
+        tamperLottery.put("activityCount", 99);
+        req("PUT", APP + "/customers/" + custGranted + "/memberships/" + mGranted, "co-p1-mixed", tamperLottery)
+                .andExpect(status().isForbidden());
+
+        Map<String, Object> createTamper = new LinkedHashMap<>();
+        createTamper.put("kind", "MALL");
+        createTamper.put("tier", "新卡");
+        createTamper.put("active", true);
+        createTamper.put("savedAmount", "50.00");
+        req("POST", APP + "/customers/" + custOther + "/memberships", "co-p1-mixed", createTamper)
+                .andExpect(status().isForbidden());
+        assertNotNull(mixed);
+    }
+
+    @Autowired com.pandora.server.crm.CrmOperationsService crmOperations;
+    @Autowired com.pandora.server.crm.CrmAccessService accessService;
+
+    private void remindMemberships() {
+        crmOperations.remindExpiringMemberships();
     }
 
     private String bearer(String actor) {

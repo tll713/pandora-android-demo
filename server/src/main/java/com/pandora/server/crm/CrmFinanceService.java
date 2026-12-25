@@ -1,5 +1,7 @@
 package com.pandora.server.crm;
 
+import com.pandora.server.service.WriteReceiptService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -26,9 +28,16 @@ public class CrmFinanceService {
                        OR (r.status='REVIEW' AND r.confirmed_refund IS NOT NULL)
                  THEN r.amount ELSE 0 END""";
     private final JdbcClient db;
+    private final WriteReceiptService writeReceipts;
 
     public CrmFinanceService(JdbcClient db) {
+        this(db, null);
+    }
+
+    @Autowired
+    public CrmFinanceService(JdbcClient db, @Autowired(required = false) WriteReceiptService writeReceipts) {
         this.db = db;
+        this.writeReceipts = writeReceipts;
     }
 
     static String validateReferenceNo(String raw) {
@@ -51,16 +60,31 @@ public class CrmFinanceService {
 
     public List<RevenueBusiness> businessChoices(Actor actor) {
         actor.require(Permission.FINANCE_MANAGE);
-        return db.sql("""
-                SELECT b.id, b.kind, b.business_date, b.title FROM crm_business b
+        DataScope scope = actor.managementWrite() ? DataScope.ALL : actor.scopeOf(Permission.FINANCE_MANAGE);
+        StringBuilder sql = new StringBuilder("""
+                SELECT b.id, b.kind, b.business_date FROM crm_business b
                 WHERE b.kind <> 'MALL_ORDER'
                   AND NOT EXISTS (SELECT 1 FROM crm_store_orders s WHERE s.business_id=b.id)
-                ORDER BY b.business_date DESC, b.id
-                """).query((rs, row) -> new RevenueBusiness(
+                """);
+        if (scope == DataScope.DEPARTMENT) {
+            sql.append("""
+                     AND (b.department = :dept OR (b.customer_id IS NOT NULL AND EXISTS (
+                         SELECT 1 FROM crm_customers c_fin WHERE c_fin.id = b.customer_id AND c_fin.department = :dept)))
+                    """).append(CONFIDENTIAL_BUSINESS_FINANCE_GUARD);
+        } else if (scope == DataScope.ASSIGNED) {
+            sql.append("""
+                     AND (COALESCE(b.recorded_by, b.owner_id) = :actor
+                          OR EXISTS (SELECT 1 FROM crm_participants p WHERE p.business_id = b.id AND p.user_id = :actor)
+                          OR (b.customer_id IS NOT NULL AND EXISTS (
+                              SELECT 1 FROM crm_customer_grants cg WHERE cg.customer_id = b.customer_id AND cg.user_id = :actor)))
+                    """).append(CONFIDENTIAL_BUSINESS_FINANCE_GUARD);
+        }
+        sql.append(" ORDER BY b.business_date DESC, b.id");
+        return bindFinanceScope(db.sql(sql.toString()), actor, scope).query((rs, row) -> new RevenueBusiness(
                 rs.getString("id"),
                 BusinessKind.valueOf(rs.getString("kind")),
                 rs.getObject("business_date", LocalDate.class),
-                rs.getString("title")
+                null
         )).list();
     }
 
@@ -180,6 +204,16 @@ public class CrmFinanceService {
         return new RevenueReport(entries, totals, total, p, s, totalPages);
     }
 
+    private static final String CONFIDENTIAL_BUSINESS_FINANCE_GUARD = """
+             AND (:canSeeConfidential = TRUE OR b.customer_id IS NULL OR NOT EXISTS (
+                  SELECT 1 FROM crm_customers c_fc1 WHERE c_fc1.id = b.customer_id AND c_fc1.tier = 'CONFIDENTIAL'))""";
+
+    private static final String CONFIDENTIAL_FINANCE_GUARD = """
+             AND (:canSeeConfidential = TRUE OR (
+                  (b.customer_id IS NULL OR NOT EXISTS (SELECT 1 FROM crm_customers c_fc1 WHERE c_fc1.id = b.customer_id AND c_fc1.tier = 'CONFIDENTIAL'))
+                  AND (r.customer_id IS NULL OR NOT EXISTS (SELECT 1 FROM crm_customers c_fc2 WHERE c_fc2.id = r.customer_id AND c_fc2.tier = 'CONFIDENTIAL'))
+             ))""";
+
     private static String scopeCondition(DataScope finScope) {
         if (finScope == DataScope.DEPARTMENT) {
             return " " + """
@@ -187,7 +221,8 @@ public class CrmFinanceService {
                           OR (b.customer_id IS NOT NULL AND EXISTS (
                               SELECT 1 FROM crm_customers c_fin WHERE c_fin.id = b.customer_id AND c_fin.department = :dept))
                           OR (r.customer_id IS NOT NULL AND EXISTS (
-                              SELECT 1 FROM crm_customers c_rev WHERE c_rev.id = r.customer_id AND c_rev.department = :dept)))""";
+                              SELECT 1 FROM crm_customers c_rev WHERE c_rev.id = r.customer_id AND c_rev.department = :dept)))"""
+                    + CONFIDENTIAL_FINANCE_GUARD;
         } else if (finScope == DataScope.ASSIGNED) {
             return " " + """
                      AND ((b.id IS NOT NULL AND (
@@ -195,16 +230,19 @@ public class CrmFinanceService {
                              OR EXISTS (SELECT 1 FROM crm_participants p WHERE p.business_id = b.id AND p.user_id = :actor)
                              OR EXISTS (SELECT 1 FROM crm_customer_grants cg WHERE cg.customer_id = b.customer_id AND cg.user_id = :actor)))
                           OR (r.customer_id IS NOT NULL AND EXISTS (
-                             SELECT 1 FROM crm_customer_grants cg2 WHERE cg2.customer_id = r.customer_id AND cg2.user_id = :actor)))""";
+                             SELECT 1 FROM crm_customer_grants cg2 WHERE cg2.customer_id = r.customer_id AND cg2.user_id = :actor)))"""
+                    + CONFIDENTIAL_FINANCE_GUARD;
         }
         return "";
     }
 
     private JdbcClient.StatementSpec bindFinanceScope(JdbcClient.StatementSpec spec, Actor actor, DataScope finScope) {
         if (finScope == DataScope.DEPARTMENT && hasValidDepartment(actor.department())) {
-            spec = spec.param("dept", actor.department());
+            spec = spec.param("dept", actor.department()).param("canSeeConfidential", actor.canSeeConfidential());
+        } else if (finScope == DataScope.DEPARTMENT) {
+            spec = spec.param("canSeeConfidential", actor.canSeeConfidential());
         } else if (finScope == DataScope.ASSIGNED) {
-            spec = spec.param("actor", actor.id());
+            spec = spec.param("actor", actor.id()).param("canSeeConfidential", actor.canSeeConfidential());
         }
         return spec;
     }
@@ -262,15 +300,44 @@ public class CrmFinanceService {
         String ref = validateReferenceNo(input.referenceNo());
         String desc = validateDescription(input.description());
 
+        DataScope finScope = actor.managementWrite() ? DataScope.ALL : actor.scopeOf(Permission.FINANCE_MANAGE);
+        if (id == null && sourceType == RevenueSourceType.OTHER && finScope != DataScope.ALL) {
+            throw forbidden();
+        }
         if (businessId != null) {
-            String bizKind = db.sql("SELECT kind FROM crm_business WHERE id=? FOR UPDATE").param(businessId)
+            StringBuilder bizSql = new StringBuilder("SELECT b.kind FROM crm_business b WHERE b.id = :businessId");
+            if (finScope == DataScope.DEPARTMENT) {
+                bizSql.append("""
+                         AND (b.department = :dept OR (b.customer_id IS NOT NULL AND EXISTS (
+                             SELECT 1 FROM crm_customers c_fin WHERE c_fin.id = b.customer_id AND c_fin.department = :dept)))
+                        """).append(CONFIDENTIAL_BUSINESS_FINANCE_GUARD);
+            } else if (finScope == DataScope.ASSIGNED) {
+                bizSql.append("""
+                         AND (COALESCE(b.recorded_by, b.owner_id) = :actor
+                              OR EXISTS (SELECT 1 FROM crm_participants p WHERE p.business_id = b.id AND p.user_id = :actor)
+                              OR (b.customer_id IS NOT NULL AND EXISTS (
+                                  SELECT 1 FROM crm_customer_grants cg WHERE cg.customer_id = b.customer_id AND cg.user_id = :actor)))
+                        """).append(CONFIDENTIAL_BUSINESS_FINANCE_GUARD);
+            }
+            bizSql.append(" FOR UPDATE");
+            String bizKind = bindFinanceScope(db.sql(bizSql.toString()).param("businessId", businessId), actor, finScope)
                     .query(String.class).optional().orElseThrow(() -> missing("服务事项"));
             if ("MALL_ORDER".equals(bizKind) || db.sql("SELECT COUNT(*) FROM crm_store_orders WHERE business_id=?").param(businessId).query(Long.class).single() > 0) {
                 throw invalid("商城营收请通过导入更新");
             }
         }
         if (customerId != null) {
-            db.sql("SELECT id FROM crm_customers WHERE id=?").param(customerId)
+            StringBuilder custSql = new StringBuilder("SELECT c.id FROM crm_customers c WHERE c.id = :customerId");
+            if (finScope == DataScope.DEPARTMENT) {
+                custSql.append(" AND c.department = :dept AND (:canSeeConfidential = TRUE OR c.tier <> 'CONFIDENTIAL')");
+            } else if (finScope == DataScope.ASSIGNED) {
+                custSql.append("""
+                         AND EXISTS (SELECT 1 FROM crm_customer_grants cg WHERE cg.customer_id = c.id AND cg.user_id = :actor)
+                         AND (:canSeeConfidential = TRUE OR c.tier <> 'CONFIDENTIAL')
+                        """);
+            }
+            custSql.append(" FOR UPDATE");
+            bindFinanceScope(db.sql(custSql.toString()).param("customerId", customerId), actor, finScope)
                     .query(String.class).optional().orElseThrow(() -> missing("客户"));
         }
 
@@ -280,8 +347,9 @@ public class CrmFinanceService {
         if (id == null) return insert(normalized);
         LockedRevenue prev = lockForWrite(actor, id);
         requirePending(prev);
-        if (prev.source() != sourceType || !java.util.Objects.equals(prev.businessId(), businessId)) {
-            throw invalid("不可更换原收入来源或关联事项");
+        if (prev.source() != sourceType || !java.util.Objects.equals(prev.businessId(), businessId)
+                || !java.util.Objects.equals(prev.customerId(), customerId)) {
+            throw invalid("不可更换原收入来源或关联事项/客户");
         }
         update(id, normalized);
         return id;
@@ -354,6 +422,9 @@ public class CrmFinanceService {
     public void deleteRevenue(Actor actor, String id) {
         requirePending(lockForWrite(actor, id));
         db.sql("DELETE FROM crm_revenue WHERE id=?").param(id).update();
+        if (writeReceipts != null) {
+            writeReceipts.clearByResourceId(id);
+        }
     }
 
     String insert(RevenueInput input) {

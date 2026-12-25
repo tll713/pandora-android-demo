@@ -231,11 +231,17 @@ public class CrmExportService {
                     row.createCell(col++).setCellValue(o.membershipEndsOn() == null ? "" : o.membershipEndsOn().toString());
                     row.createCell(col++).setCellValue(safeText(o.memberNotes()));
                     if (seeRebate) {
-                        row.createCell(col++).setCellValue(decimalDouble(o.memberSavedAmount()));
+                        var savedCell = row.createCell(col++);
+                        if (o.memberSavedAmount() != null) savedCell.setCellValue(o.memberSavedAmount().doubleValue());
+                        else savedCell.setCellValue("");
                     }
                     if (seeLottery) {
-                        row.createCell(col++).setCellValue(o.activityCount() == null ? 0 : o.activityCount());
-                        row.createCell(col++).setCellValue(o.missedPrizeCount() == null ? 0 : o.missedPrizeCount());
+                        var actCell = row.createCell(col++);
+                        if (o.activityCount() != null) actCell.setCellValue(o.activityCount());
+                        else actCell.setCellValue("");
+                        var missedCell = row.createCell(col++);
+                        if (o.missedPrizeCount() != null) missedCell.setCellValue(o.missedPrizeCount());
+                        else missedCell.setCellValue("");
                     }
                     row.createCell(col++).setCellValue(safeText(o.orderNo()));
                     row.createCell(col++).setCellValue(plaintext ? safeText(o.consignee()) : maskName(o.consignee()));
@@ -246,8 +252,12 @@ public class CrmExportService {
                     row.createCell(col++).setCellValue(safeText(o.trackingNo()));
                     row.createCell(col++).setCellValue(safeText(o.productInfo()));
                     if (seeRebate) {
-                        row.createCell(col++).setCellValue(decimalDouble(o.orderAmount()));
-                        row.createCell(col++).setCellValue(decimalDouble(o.paidAmount()));
+                        var orderAmtCell = row.createCell(col++);
+                        if (o.orderAmount() != null) orderAmtCell.setCellValue(o.orderAmount().doubleValue());
+                        else orderAmtCell.setCellValue("");
+                        var paidAmtCell = row.createCell(col++);
+                        if (o.paidAmount() != null) paidAmtCell.setCellValue(o.paidAmount().doubleValue());
+                        else paidAmtCell.setCellValue("");
                     }
                     row.createCell(col++).setCellValue(safeText(o.orderStatusRaw()));
                     row.createCell(col++).setCellValue(o.orderedAt() == null ? "" : o.orderedAt().format(EXPORT_DT));

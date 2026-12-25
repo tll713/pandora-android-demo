@@ -129,8 +129,14 @@ public class HrOnboardingService {
     public User updateMember(Actor actor, String targetUserId, String name, String phone, String gender,
                              String idNumber, String department, String role, boolean enabled, String directReviewerId) {
         actor.require(Permission.HR_ONBOARDING);
+        if (actor.id().equals(targetUserId)) {
+            throw forbidden();
+        }
         User target = userRepository.findForUpdate(targetUserId).orElseThrow(() -> missing("员工"));
         requireManageableRole(actor, target.getRole());
+        if (!actor.managementWrite() && target.isEnabled() != enabled) {
+            throw forbidden();
+        }
         if (role == null) throw invalid("请选择有效岗位身份");
         try {
             requireManageableRole(actor, User.Role.valueOf(role));

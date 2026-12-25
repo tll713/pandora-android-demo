@@ -50,10 +50,14 @@ public class TaskService {
 
     // ============ 查询 ============
 
+    private static final List<User.Role> DEPT_MANAGEABLE_ROLES = List.of(
+            User.Role.DEPT_MANAGER, User.Role.TEAM_LEAD, User.Role.EMPLOYEE);
+
     public List<Task> getVisibleTasks(User user) {
         if (user.isGlobal()) return taskRepository.findByDeletedFalse();
         if (user.isManager()) return taskRepository.findVisibleToCreatorOrDepartmentOwner(
-                user.getId(), user.getDepartment(), user.getRole() == User.Role.DEPT_MANAGER, User.Role.EMPLOYEE);
+                user.getId(), user.getDepartment(), user.getRole() == User.Role.DEPT_MANAGER,
+                DEPT_MANAGEABLE_ROLES, User.Role.EMPLOYEE);
         return taskRepository.findVisibleToCreatorOrOwner(user.getId());
     }
 
@@ -63,7 +67,8 @@ public class TaskService {
                 AND (t.creator_id = :actor OR EXISTS (
                     SELECT 1 FROM task_owners o JOIN users u ON u.id=o.user_id
                     WHERE o.task_id=t.id AND (o.user_id=:actor OR (u.department=:department
-                        AND (:departmentManager=TRUE OR (:teamLead=TRUE AND u.role='EMPLOYEE'))))
+                        AND ((:departmentManager=TRUE AND u.role IN ('DEPT_MANAGER', 'TEAM_LEAD', 'EMPLOYEE'))
+                             OR (:teamLead=TRUE AND u.role='EMPLOYEE'))))
                 ))
                 """).param("actor", user.getId()).param("departmentManager", user.getRole() == User.Role.DEPT_MANAGER)
                 .param("teamLead", user.getRole() == User.Role.TEAM_LEAD).param("department", user.getDepartment());
@@ -327,7 +332,8 @@ public class TaskService {
             where.append(" AND (t.creator_id = :actor OR EXISTS (")
                     .append("SELECT 1 FROM task_owners o JOIN users u ON u.id = o.user_id ")
                     .append("WHERE o.task_id = t.id AND (o.user_id = :actor OR (u.department = :department ")
-                    .append("AND (:departmentManager = TRUE OR (:teamLead = TRUE AND u.role = 'EMPLOYEE'))))))");
+                    .append("AND ((:departmentManager = TRUE AND u.role IN ('DEPT_MANAGER', 'TEAM_LEAD', 'EMPLOYEE')) ")
+                    .append("OR (:teamLead = TRUE AND u.role = 'EMPLOYEE'))))))");
         } else {
             where.append(" AND (t.creator_id = :actor OR EXISTS (")
                     .append("SELECT 1 FROM task_owners o WHERE o.task_id = t.id AND o.user_id = :actor))");
@@ -489,7 +495,7 @@ public class TaskService {
         if (user == null || target == null) return false;
         if (user.isGlobal() || user.getId().equals(target.getId())) return true;
         return Objects.equals(user.getDepartment(), target.getDepartment()) &&
-                (user.getRole() == User.Role.DEPT_MANAGER ||
+                ((user.getRole() == User.Role.DEPT_MANAGER && DEPT_MANAGEABLE_ROLES.contains(target.getRole())) ||
                         (user.getRole() == User.Role.TEAM_LEAD && target.getRole() == User.Role.EMPLOYEE));
     }
 

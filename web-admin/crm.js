@@ -392,7 +392,8 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
         const extraPerm = (s.permissions || []).length > 2 ? ' <small class="muted">+' + ((s.permissions || []).length - 2) + '</small>' : '';
         const custGrantNote = s.customerGrantCount > 0 ? '<div class="cell-sub">授权客户 ' + s.customerGrantCount + ' 位</div>' : '';
         const protectedUser = ['ADMIN', 'FOUNDER'].includes(s.role);
-        const canEditTarget = canOnboard() && !protectedUser && (isMgmtWrite() || !['DEPT_MANAGER', 'SHAREHOLDER'].includes(s.role));
+        const isSelf = s.id === state.user?.id;
+        const canEditTarget = canOnboard() && !protectedUser && !isSelf && (isMgmtWrite() || !['DEPT_MANAGER', 'SHAREHOLDER'].includes(s.role));
         const canPermTarget = s.enabled && canManagePerms() && (!protectedUser || (state.user?.role === 'FOUNDER' && s.role === 'ADMIN'));
         const actions = [
           links('crm-staff', s.id, '档案与合同'),
@@ -860,7 +861,7 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
       depts.map(d => '<option value="' + esc(d) + '">').join('') + '</datalist></label>' +
       select('role', '组织身份', enumOptions(roleOpts, u.role === 'OPERATIONS_PARTNER' || u.role === 'RESOURCE_PARTNER' ? 'PARTNER' : u.role)) +
       select('directReviewerId', '直属审核人', option('', '自动判断', '')) +
-      (u.enabled ? '' : checkbox('enabled', '重新启用此账号', false)) +
+      (u.enabled || !isMgmtWrite() ? '' : checkbox('enabled', '重新启用此账号', false)) +
       '<p class="form-hint full">调整部门或降级时，系统会自动清空失效的直属审核人，并级联回收其作为原部门主管转授的下属权限。</p>' +
       '</div>' + formActions('保存修改') + '</form>',
       'MEMBER EDIT', {
@@ -870,7 +871,7 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
             name: data.name.trim(), phone: data.phone.trim(),
             gender: data.gender || (u.gender === '其他' ? '其他' : ''),
             idNumber: data.idNumber.trim(), department: data.department.trim(),
-            role: data.role, enabled: u.enabled || data.enabled === 'on', directReviewerId: data.directReviewerId
+            role: data.role, enabled: isMgmtWrite() ? (u.enabled || data.enabled === 'on') : u.enabled, directReviewerId: data.directReviewerId
           };
           return mutate(() => api(recordPath('/hr/users', id), { method: 'PUT', body }), '成员信息已更新');
         }
@@ -934,10 +935,12 @@ window.createPandoraCrm = function createPandoraCrm(ui) {
       '<button type="button" class="btn small" data-tpl="' + esc(t.code) + '">' + esc(t.label) + '</button>'
     ).join('');
 
+    const globalDefaultPerms = new Set(['FINANCE_VIEW', 'FINANCE_MANAGE', 'HR_ONBOARDING', 'MALL_IMPORT', 'LOTTERY_METRICS_VIEW']);
     const rowsHtml = (meta.assignablePermissions || []).map(p => {
       const cur = currentMap.get(p);
       const checked = Boolean(cur);
-      const scopeVal = cur?.dataScope || 'ASSIGNED';
+      const defaultScope = globalDefaultPerms.has(p) && (meta.assignableScopes || []).includes('ALL') ? 'ALL' : 'ASSIGNED';
+      const scopeVal = cur?.dataScope || defaultScope;
       if (cur && meta.departmentManager && (cur.grantSource !== 'DEPT_DELEGATED' || cur.grantedBy !== state.user.id)) {
         return '<p>' + esc(permLabels[p] || p) + ' · ' + esc(scopeLabels[scopeVal]) + '（上级授权，只读）</p>';
       }

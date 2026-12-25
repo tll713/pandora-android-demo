@@ -43,10 +43,10 @@ class CrmStoreSyncClientTest {
 
     @Test
     void sendsCursorOverlapLimitAndBearerTokenAndParsesContract() throws Exception {
-        AtomicReference<String> query = new AtomicReference<>();
+        java.util.List<String> queries = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
         AtomicReference<String> authorization = new AtomicReference<>();
         server.createContext("/sync", exchange -> {
-            query.set(exchange.getRequestURI().getRawQuery());
+            queries.add(exchange.getRequestURI().getRawQuery());
             authorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
             respond(exchange, 200, """
                     {"items":[{"type":"MEMBER","externalId":"member-1","updatedAt":"2026-11-23T10:01:00Z",
@@ -58,16 +58,22 @@ class CrmStoreSyncClientTest {
         CrmStoreSyncClient.Page page = client.fetch(new CrmStoreSyncClient.Cursor(
                 OffsetDateTime.parse("2026-11-23T10:00:00Z"), "member-0"));
 
-        Map<String, String> parameters = parameters(query.get());
+        Map<String, String> parameters = parameters(queries.getFirst());
         assertEquals("25", parameters.get("limit"));
         assertEquals(OffsetDateTime.parse("2026-11-23T09:59:00Z"), OffsetDateTime.parse(parameters.get("updatedSince")));
-        assertEquals("member-0", parameters.get("afterId"));
+        assertNull(parameters.get("afterId"));
         assertEquals("Bearer contract-token", authorization.get());
         assertEquals(1, page.items().size());
         assertEquals(CrmStoreSyncClient.ItemKind.MEMBER, page.items().getFirst().kind());
         assertEquals("线上客户", page.items().getFirst().payload().get("name").asText());
         assertEquals(new CrmStoreSyncClient.Cursor(OffsetDateTime.parse("2026-11-23T10:01:00Z"), "member-1"), page.cursor());
         assertFalse(page.hasMore());
+
+        client.fetch(page.cursor(), false);
+        Map<String, String> nextParams = parameters(queries.get(1));
+        assertEquals("25", nextParams.get("limit"));
+        assertEquals(OffsetDateTime.parse("2026-11-23T10:01:00Z"), OffsetDateTime.parse(nextParams.get("updatedSince")));
+        assertEquals("member-1", nextParams.get("afterId"));
     }
 
     @Test

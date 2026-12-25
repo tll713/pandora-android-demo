@@ -69,30 +69,36 @@ public class CrmOperationsService {
              AND (:canSeeConfidential = TRUE OR c.tier <> 'CONFIDENTIAL'))
             """;
 
-    private static final String CUSTOMER_SCOPE_FOR_BUSINESS = """
-            EXISTS (
+    private static final String CUSTOMER_PII_VISIBLE_COND = """
+            (:hasCustomerPerm = TRUE AND EXISTS (
                 SELECT 1 FROM crm_customers c_ent
                 WHERE c_ent.id = b.customer_id
                   AND (:canSeeConfidential = TRUE OR c_ent.tier <> 'CONFIDENTIAL')
                   AND (:custScope = 'ALL'
                        OR (:custScope = 'DEPARTMENT' AND c_ent.department = :dept AND :dept <> '' AND :dept <> '待分配')
                        OR EXISTS (SELECT 1 FROM crm_customer_grants cg WHERE cg.customer_id = c_ent.id AND cg.user_id = :actor))
-            )
+            ))
+            """;
+
+    private static final String CONFIDENTIAL_BUSINESS_GUARD = """
+            (b.customer_id IS NULL OR :canSeeConfidential = TRUE OR NOT EXISTS (
+                SELECT 1 FROM crm_customers c_conf WHERE c_conf.id = b.customer_id AND c_conf.tier = 'CONFIDENTIAL'
+            ))
             """;
 
     private static final String SERVICE_ITEM_SCOPE = """
-            (b.kind <> 'MALL_ORDER' AND (
+            (b.kind <> 'MALL_ORDER' AND :hasServicePerm = TRUE AND """ + " " + CONFIDENTIAL_BUSINESS_GUARD + " AND (" + """
                 :itemScope = 'ALL'
                 OR (:itemScope = 'DEPARTMENT' AND b.department = :dept AND :dept <> '' AND :dept <> '待分配')
                 OR COALESCE(b.recorded_by, b.owner_id) = :actor
                 OR EXISTS (SELECT 1 FROM crm_item_successors r WHERE r.business_id=b.id AND r.user_id=:actor)
                 OR EXISTS (SELECT 1 FROM crm_participants p WHERE p.business_id = b.id AND p.user_id = :actor)
-                OR (b.customer_id IS NOT NULL AND """ + " " + CUSTOMER_SCOPE_FOR_BUSINESS + ")" + """
+                OR (b.customer_id IS NOT NULL AND """ + " " + CUSTOMER_PII_VISIBLE_COND + ")" + """
             ))
             """;
 
     private static final String MALL_ORDER_SCOPE = """
-            (b.kind = 'MALL_ORDER' AND (
+            (b.kind = 'MALL_ORDER' AND :hasMallPerm = TRUE AND """ + " " + CONFIDENTIAL_BUSINESS_GUARD + " AND (" + """
                 :orderScope = 'ALL'
                 OR (b.customer_id IS NOT NULL AND EXISTS (
                     SELECT 1 FROM crm_customers c_ord
@@ -134,9 +140,61 @@ public class CrmOperationsService {
         return actor.scopeOf(Permission.MALL_ORDER_VIEW).name();
     }
 
-    private String customerScopeForBusiness(Actor actor) {
+    private String memberMetricsScope(Actor actor) {
         if (actor.managementRead() || actor.managementWrite()) return "ALL";
-        return actor.highestScope(Permission.CUSTOMER_MANAGE, Permission.SERVICE_ITEM_MANAGE, Permission.MALL_ORDER_VIEW).name();
+        if (actor.hasPermission(Permission.CUSTOMER_MANAGE)) return actor.scopeOf(Permission.CUSTOMER_MANAGE).name();
+        return actor.scopeOf(Permission.MALL_ORDER_VIEW).name();
+    }
+
+    private static String scopeParam(DataScope scope) {
+        return scope == null ? "NONE" : scope.name();
+    }
+
+    private static String customerFieldScopeSql(String custAlias, String scopeParam) {
+        return "(:" + scopeParam + " = 'ALL'"
+                + " OR (:" + scopeParam + " = 'DEPARTMENT' AND " + custAlias + ".department = :dept AND :dept <> '' AND :dept <> '待分配')"
+                + " OR (:" + scopeParam + " IN ('DEPARTMENT', 'ASSIGNED') AND EXISTS (SELECT 1 FROM crm_customer_grants cg_f"
+                + " WHERE cg_f.customer_id = " + custAlias + ".id AND cg_f.user_id = :actor)))";
+    }
+
+    private static String businessFieldScopeSql(String bizAlias, String custAlias, String scopeParam) {
+        return "(:" + scopeParam + " = 'ALL'"
+                + " OR (" + bizAlias + ".customer_id IS NULL AND :" + scopeParam + " = 'DEPARTMENT'"
+                + " AND " + bizAlias + ".department = :dept AND :dept <> '' AND :dept <> '待分配')"
+                + " OR (" + bizAlias + ".customer_id IS NOT NULL AND (:canSeeConfidential = TRUE OR " + custAlias + ".tier <> 'CONFIDENTIAL')"
+                + " AND " + customerFieldScopeSql(custAlias, scopeParam) + "))";
+    }
+
+    private boolean scopeCoversCustomer(Actor actor, DataScope scope, String customerId) {
+        if (scope == null || customerId == null) return false;
+        if (scope == DataScope.ALL) return true;
+        return db.sql("""
+                SELECT COUNT(*) FROM crm_customers c
+                WHERE c.id = :id AND (:canSeeConfidential = TRUE OR c.tier <> 'CONFIDENTIAL')
+                  AND ((:scope = 'DEPARTMENT' AND c.department = :dept AND :dept <> '' AND :dept <> '待分配')
+                       OR EXISTS (SELECT 1 FROM crm_customer_grants cg WHERE cg.customer_id = c.id AND cg.user_id = :actor))
+                """)
+                .param("id", customerId)
+                .param("scope", scope.name())
+                .param("actor", actor.id())
+                .param("dept", actor.department())
+                .param("canSeeConfidential", actor.canSeeConfidential())
+                .query(Long.class).single() > 0;
+    }
+
+    private boolean rebateVisibleForBusiness(Actor actor, Business business) {
+        DataScope scope = actor.rebateScope();
+        if (scope == null) return false;
+        if (scope == DataScope.ALL) return true;
+        if (business.customerId() != null) {
+            return scopeCoversCustomer(actor, scope, business.customerId());
+        }
+        if (scope == DataScope.DEPARTMENT && hasValidDepartment(actor.department())
+                && Objects.equals(actor.department(), business.department())) {
+            return true;
+        }
+        return business.kind() != BusinessKind.MALL_ORDER && Objects.equals(actor.id(),
+                business.recordedBy() != null ? business.recordedBy() : business.ownerId());
     }
 
     // ======================== Web 端脱敏摘要与概览 ========================
@@ -272,13 +330,15 @@ public class CrmOperationsService {
                           OR LOWER(COALESCE(d.order_no, '')) LIKE :kw OR LOWER(COALESCE(d.trade_no, '')) LIKE :kw
                           OR LOWER(COALESCE(d.tracking_no, '')) LIKE :kw OR LOWER(COALESCE(d.product_info, '')) LIKE :kw)""");
         }
-        String baseFrom = " FROM crm_business b LEFT JOIN crm_store_order_details d ON d.business_id = b.id " + where;
+        String baseFrom = " FROM crm_business b LEFT JOIN crm_store_order_details d ON d.business_id = b.id LEFT JOIN crm_customers c_field ON c_field.id = b.customer_id " + where;
         var countSpec = bindMallScope(db.sql("SELECT COUNT(*) " + baseFrom), actor);
         var listSpec = bindMallScope(db.sql("""
                 SELECT b.id, b.customer_id, b.kind, b.business_date, b.status, b.department,
                        d.order_no, d.trade_no, d.express_company, d.tracking_no, d.product_info,
-                       d.order_amount, d.paid_amount, d.order_status_raw, d.payment_status_raw, d.ordered_at
-                """ + baseFrom + " ORDER BY b.business_date DESC, b.id LIMIT :limit OFFSET :offset"), actor)
+                       d.order_amount, d.paid_amount, d.order_status_raw, d.payment_status_raw, d.ordered_at,
+                       CASE WHEN """ + " " + businessFieldScopeSql("b", "c_field", "rebateScope") + " THEN TRUE ELSE FALSE END AS can_see_rebate\n"
+                + baseFrom + " ORDER BY b.business_date DESC, b.id LIMIT :limit OFFSET :offset"), actor)
+                .param("rebateScope", scopeParam(actor.rebateScope()))
                 .param("limit", s).param("offset", (p - 1) * s);
         if (status != null) { countSpec = countSpec.param("status", status.name()); listSpec = listSpec.param("status", status.name()); }
         if (from != null) { countSpec = countSpec.param("from", from); listSpec = listSpec.param("from", from); }
@@ -289,23 +349,25 @@ public class CrmOperationsService {
             listSpec = listSpec.param("kw", like);
         }
         long total = countSpec.query(Long.class).single();
-        boolean seeRebate = actor.canSeeRebateAmount();
-        List<BusinessSummary> items = listSpec.query((rs, row) -> mapBusinessSummary(rs, seeRebate)).list();
+        List<BusinessSummary> items = listSpec.query((rs, row) -> mapBusinessSummary(rs, rs.getBoolean("can_see_rebate"))).list();
         return new PageResult<>(items, total, p, s, (int) Math.max(1, (total + s - 1) / s));
     }
 
     /** 兼容旧版 /crm/summary/business 接口。 */
     public List<BusinessSummary> businessSummaries(Actor actor) {
         actor.requireReadAny(Permission.SERVICE_ITEM_MANAGE, Permission.MALL_ORDER_VIEW, Permission.CUSTOMER_MANAGE);
-        boolean seeRebate = actor.canSeeRebateAmount();
         return bindAllBizScope(db.sql("""
                 SELECT b.id, b.customer_id, b.kind, b.business_date, b.status, b.department,
                        d.order_no, d.trade_no, d.express_company, d.tracking_no, d.product_info,
-                       d.order_amount, d.paid_amount, d.order_status_raw, d.payment_status_raw, d.ordered_at
+                       d.order_amount, d.paid_amount, d.order_status_raw, d.payment_status_raw, d.ordered_at,
+                       CASE WHEN """ + " " + businessFieldScopeSql("b", "c_field", "rebateScope") + """
+                        THEN TRUE ELSE FALSE END AS can_see_rebate
                 FROM crm_business b
                 LEFT JOIN crm_store_order_details d ON d.business_id = b.id
+                LEFT JOIN crm_customers c_field ON c_field.id = b.customer_id
                 WHERE """ + " " + LEGACY_BUSINESS_SCOPE + " ORDER BY b.business_date DESC, b.id"), actor)
-                .query((rs, row) -> mapBusinessSummary(rs, seeRebate)).list();
+                .param("rebateScope", scopeParam(actor.rebateScope()))
+                .query((rs, row) -> mapBusinessSummary(rs, rs.getBoolean("can_see_rebate"))).list();
     }
 
     public PageResult<BusinessSummary> businessSummariesPage(Actor actor, int page, int size, String keyword,
@@ -331,13 +393,15 @@ public class CrmOperationsService {
                           OR LOWER(COALESCE(d.trade_no, '')) LIKE :kw
                           OR LOWER(COALESCE(d.tracking_no, '')) LIKE :kw)""");
         }
-        String baseFrom = " FROM crm_business b LEFT JOIN crm_store_order_details d ON d.business_id = b.id " + where;
+        String baseFrom = " FROM crm_business b LEFT JOIN crm_store_order_details d ON d.business_id = b.id LEFT JOIN crm_customers c_field ON c_field.id = b.customer_id " + where;
         var countSpec = bindAllBizScope(db.sql("SELECT COUNT(*) " + baseFrom), actor);
         var listSpec = bindAllBizScope(db.sql("""
                 SELECT b.id, b.customer_id, b.kind, b.business_date, b.status, b.department,
                        d.order_no, d.trade_no, d.express_company, d.tracking_no, d.product_info,
-                       d.order_amount, d.paid_amount, d.order_status_raw, d.payment_status_raw, d.ordered_at
-                """ + baseFrom + " ORDER BY b.business_date DESC, b.id LIMIT :limit OFFSET :offset"), actor)
+                       d.order_amount, d.paid_amount, d.order_status_raw, d.payment_status_raw, d.ordered_at,
+                       CASE WHEN """ + " " + businessFieldScopeSql("b", "c_field", "rebateScope") + " THEN TRUE ELSE FALSE END AS can_see_rebate\n"
+                + baseFrom + " ORDER BY b.business_date DESC, b.id LIMIT :limit OFFSET :offset"), actor)
+                .param("rebateScope", scopeParam(actor.rebateScope()))
                 .param("limit", s).param("offset", (p - 1) * s);
         if (kind != null) { countSpec = countSpec.param("kind", kind.name()); listSpec = listSpec.param("kind", kind.name()); }
         if (status != null) { countSpec = countSpec.param("status", status.name()); listSpec = listSpec.param("status", status.name()); }
@@ -349,8 +413,7 @@ public class CrmOperationsService {
             listSpec = listSpec.param("kw", like);
         }
         long total = countSpec.query(Long.class).single();
-        boolean seeRebate = actor.canSeeRebateAmount();
-        List<BusinessSummary> items = listSpec.query((rs, row) -> mapBusinessSummary(rs, seeRebate)).list();
+        List<BusinessSummary> items = listSpec.query((rs, row) -> mapBusinessSummary(rs, rs.getBoolean("can_see_rebate"))).list();
         return new PageResult<>(items, total, p, s, (int) Math.max(1, (total + s - 1) / s));
     }
 
@@ -429,23 +492,33 @@ public class CrmOperationsService {
         if (!deptFilter.isEmpty()) where.append(" AND c.department = :deptFilter");
         if (!kw.isEmpty()) where.append(" AND (LOWER(c.id) LIKE :kw OR LOWER(m.tier) LIKE :kw OR LOWER(c.department) LIKE :kw)");
 
+        String lotteryCond = "((:canSeeConfidential = TRUE OR c.tier <> 'CONFIDENTIAL') AND " + customerFieldScopeSql("c", "lotteryScope") + ")";
+        String rebateCond = "((:canSeeConfidential = TRUE OR c.tier <> 'CONFIDENTIAL') AND " + customerFieldScopeSql("c", "rebateScope") + ")";
         String baseJoin = " FROM crm_memberships m JOIN crm_customers c ON c.id = m.customer_id " + where;
         var aggSpec = db.sql("""
                 SELECT COUNT(*) AS cnt,
-                       COALESCE(SUM(m.activity_count), 0) AS total_act,
-                       COALESCE(SUM(m.missed_prize_count), 0) AS total_missed,
-                       COALESCE(SUM(m.saved_amount), 0.00) AS total_saved
-                """ + baseJoin)
-                .param("custScope", customerScopeForBusiness(actor))
+                       COALESCE(SUM(CASE WHEN %s THEN m.activity_count ELSE 0 END), 0) AS total_act,
+                       COALESCE(SUM(CASE WHEN %s THEN m.missed_prize_count ELSE 0 END), 0) AS total_missed,
+                       COALESCE(SUM(CASE WHEN %s THEN m.saved_amount ELSE 0.00 END), 0.00) AS total_saved
+                """.formatted(lotteryCond, lotteryCond, rebateCond) + baseJoin)
+                .param("custScope", memberMetricsScope(actor))
+                .param("lotteryScope", scopeParam(actor.lotteryScope()))
+                .param("rebateScope", scopeParam(actor.rebateScope()))
                 .param("actor", actor.id())
                 .param("dept", actor.department())
                 .param("canSeeConfidential", actor.canSeeConfidential());
         var listSpec = db.sql("""
                 SELECT c.id AS customer_id, c.type AS customer_type, c.department, c.tier AS customer_tier,
                        m.tier AS membership_tier, m.ends_on, m.active,
-                       m.activity_count, m.missed_prize_count, m.saved_amount
-                """ + baseJoin + " ORDER BY m.activity_count DESC, m.saved_amount DESC, c.id LIMIT :limit OFFSET :offset")
-                .param("custScope", customerScopeForBusiness(actor))
+                       m.activity_count, m.missed_prize_count, m.saved_amount,
+                       CASE WHEN %s THEN TRUE ELSE FALSE END AS can_see_lottery,
+                       CASE WHEN %s THEN TRUE ELSE FALSE END AS can_see_rebate
+                """.formatted(lotteryCond, rebateCond) + baseJoin
+                + " ORDER BY CASE WHEN " + lotteryCond + " THEN m.activity_count ELSE -1 END DESC,"
+                + " CASE WHEN " + rebateCond + " THEN m.saved_amount ELSE -1 END DESC, c.id LIMIT :limit OFFSET :offset")
+                .param("custScope", memberMetricsScope(actor))
+                .param("lotteryScope", scopeParam(actor.lotteryScope()))
+                .param("rebateScope", scopeParam(actor.rebateScope()))
                 .param("actor", actor.id())
                 .param("dept", actor.department())
                 .param("canSeeConfidential", actor.canSeeConfidential())
@@ -462,18 +535,22 @@ public class CrmOperationsService {
                 rs.getLong("cnt"), rs.getLong("total_act"), rs.getLong("total_missed"), rs.getBigDecimal("total_saved")
         )).single();
 
-        List<MemberMetricItem> items = listSpec.query((rs, row) -> new MemberMetricItem(
-                rs.getString("customer_id"),
-                CustomerType.valueOf(rs.getString("customer_type")),
-                rs.getString("department") == null ? "" : rs.getString("department"),
-                CustomerTier.valueOf(rs.getString("customer_tier")),
-                rs.getString("membership_tier"),
-                rs.getObject("ends_on", LocalDate.class),
-                rs.getBoolean("active"),
-                seeLottery ? rs.getInt("activity_count") : null,
-                seeLottery ? rs.getInt("missed_prize_count") : null,
-                seeRebate ? rs.getBigDecimal("saved_amount") : null
-        )).list();
+        List<MemberMetricItem> items = listSpec.query((rs, row) -> {
+            boolean rowLottery = rs.getBoolean("can_see_lottery");
+            boolean rowRebate = rs.getBoolean("can_see_rebate");
+            return new MemberMetricItem(
+                    rs.getString("customer_id"),
+                    CustomerType.valueOf(rs.getString("customer_type")),
+                    rs.getString("department") == null ? "" : rs.getString("department"),
+                    CustomerTier.valueOf(rs.getString("customer_tier")),
+                    rs.getString("membership_tier"),
+                    rs.getObject("ends_on", LocalDate.class),
+                    rs.getBoolean("active"),
+                    rowLottery ? rs.getInt("activity_count") : null,
+                    rowLottery ? rs.getInt("missed_prize_count") : null,
+                    rowRebate ? rs.getBigDecimal("saved_amount") : null
+            );
+        }).list();
 
         PageResult<MemberMetricItem> pageRes = new PageResult<>(items, agg.count(), p, s, (int) Math.max(1, (agg.count() + s - 1) / s));
         return new MemberMetricsOverview(
@@ -886,8 +963,8 @@ public class CrmOperationsService {
     @Transactional(readOnly = true)
     public CustomerDetail customerDetail(Actor actor, String id) {
         Customer profile = customer(actor, id);
-        boolean seeLottery = actor.canSeeLotteryMetrics();
-        boolean seeRebate = actor.canSeeRebateAmount();
+        boolean seeLottery = scopeCoversCustomer(actor, actor.lotteryScope(), id);
+        boolean seeRebate = scopeCoversCustomer(actor, actor.rebateScope(), id);
 
         List<Membership> memberships = db.sql("""
                 SELECT id, customer_id, kind, tier, starts_on, ends_on, active,
@@ -950,10 +1027,25 @@ public class CrmOperationsService {
     @Transactional
     public String saveMembership(Actor actor, String customerId, String membershipId, MembershipInput input) {
         lockAccessibleCustomer(actor, customerId);
+        boolean canWriteRebate = scopeCoversCustomer(actor, actor.rebateScope(), customerId);
+        boolean canWriteLottery = scopeCoversCustomer(actor, actor.lotteryScope(), customerId);
+        if (input.startsOn() != null && input.endsOn() != null) dates(input.startsOn(), input.endsOn());
         if (membershipId == null) {
-            String id = insertMembership(customerId, input);
-            if (input.initialEntitlements() != null) {
-                for (EntitlementInput ent : input.initialEntitlements()) {
+            if (!canWriteRebate && input.savedAmount() != null && input.savedAmount().compareTo(BigDecimal.ZERO) != 0) {
+                throw forbidden();
+            }
+            if (!canWriteLottery && ((input.activityCount() != null && input.activityCount() != 0)
+                    || (input.missedPrizeCount() != null && input.missedPrizeCount() != 0))) {
+                throw forbidden();
+            }
+            MembershipInput sanitized = new MembershipInput(input.kind(), input.tier(), input.startsOn(), input.endsOn(),
+                    input.active(), input.initialEntitlements(), input.notes(),
+                    canWriteRebate ? input.savedAmount() : BigDecimal.ZERO,
+                    canWriteLottery ? input.activityCount() : Integer.valueOf(0),
+                    canWriteLottery ? input.missedPrizeCount() : Integer.valueOf(0));
+            String id = insertMembership(customerId, sanitized);
+            if (sanitized.initialEntitlements() != null) {
+                for (EntitlementInput ent : sanitized.initialEntitlements()) {
                     String entId = newId();
                     db.sql("INSERT INTO crm_entitlements (id, membership_id, name, quantity) VALUES (?, ?, ?, ?)")
                             .params(entId, id, ent.name().strip(), ent.quantity()).update();
@@ -963,8 +1055,22 @@ public class CrmOperationsService {
         }
         Membership existing = membership(membershipId, customerId);
         if (existing.kind() != input.kind()) throw invalid("已建档会员资格的类型不可更改");
-        dates(input.startsOn(), input.endsOn());
-        updateMembership(membershipId, input);
+        BigDecimal saved = input.savedAmount();
+        Integer act = input.activityCount();
+        Integer missed = input.missedPrizeCount();
+        if (!canWriteRebate) {
+            if (saved != null && existing.savedAmount().compareTo(saved) != 0) throw forbidden();
+            saved = existing.savedAmount();
+        }
+        if (!canWriteLottery) {
+            if (act != null && !Objects.equals(existing.activityCount(), act)) throw forbidden();
+            if (missed != null && !Objects.equals(existing.missedPrizeCount(), missed)) throw forbidden();
+            act = existing.activityCount();
+            missed = existing.missedPrizeCount();
+        }
+        MembershipInput sanitized = new MembershipInput(input.kind(), input.tier(), input.startsOn(), input.endsOn(),
+                input.active(), input.initialEntitlements(), input.notes(), saved, act, missed);
+        updateMembership(membershipId, sanitized);
         return membershipId;
     }
 
@@ -1042,7 +1148,7 @@ public class CrmOperationsService {
     public List<Business> serviceItems(Actor actor) {
         actor.require(Permission.SERVICE_ITEM_MANAGE);
         String columns = BUSINESS_COLUMNS.replace("c.name AS customer_name",
-                "CASE WHEN b.customer_id IS NULL THEN NULL WHEN :allAccess=TRUE OR " + CUSTOMER_SCOPE_FOR_BUSINESS + " THEN c.name ELSE NULL END AS customer_name");
+                "CASE WHEN b.customer_id IS NULL THEN NULL WHEN :allAccess=TRUE OR " + CUSTOMER_PII_VISIBLE_COND + " THEN c.name ELSE NULL END AS customer_name");
         return bindServiceScope(db.sql(columns + "WHERE " + SERVICE_ITEM_SCOPE + " ORDER BY b.business_date DESC, b.id"), actor)
                 .param("allAccess", actor.managementWrite())
                 .query(this::mapBusinessRow).list();
@@ -1068,7 +1174,7 @@ public class CrmOperationsService {
     public List<Business> business(Actor actor) {
         actor.requireAny(Permission.SERVICE_ITEM_MANAGE, Permission.MALL_ORDER_VIEW, Permission.CUSTOMER_MANAGE);
         String columns = BUSINESS_COLUMNS.replace("c.name AS customer_name",
-                "CASE WHEN b.customer_id IS NULL THEN NULL WHEN :allAccess=TRUE OR " + CUSTOMER_SCOPE_FOR_BUSINESS + " THEN c.name ELSE NULL END AS customer_name");
+                "CASE WHEN b.customer_id IS NULL THEN NULL WHEN :allAccess=TRUE OR " + CUSTOMER_PII_VISIBLE_COND + " THEN c.name ELSE NULL END AS customer_name");
         return bindAllBizScope(db.sql(columns + "WHERE " + LEGACY_BUSINESS_SCOPE + " ORDER BY b.business_date DESC, b.id"), actor)
                 .param("allAccess", actor.managementWrite())
                 .query(this::mapBusinessRow).list();
@@ -1099,7 +1205,7 @@ public class CrmOperationsService {
         String scopeSql = mallOnly == Boolean.TRUE ? MALL_ORDER_SCOPE
                 : (mallOnly == Boolean.FALSE ? SERVICE_ITEM_SCOPE : LEGACY_BUSINESS_SCOPE);
         StringBuilder where = new StringBuilder(" WHERE ").append(scopeSql);
-        if (payment != null) where.append("""
+        if (payment != null) where.append(" AND ").append(businessFieldScopeSql("b", "c", "rebateScope")).append("""
                  AND EXISTS (SELECT 1 FROM crm_revenue r WHERE r.business_id=b.id
                       AND CASE WHEN r.status='REVIEW' AND r.confirmed_refund IS NOT NULL
                                THEN 'PARTIAL' ELSE r.status END = :payment)
@@ -1113,7 +1219,7 @@ public class CrmOperationsService {
             where.append(" AND (LOWER(b.id) LIKE :kw OR LOWER(b.title) LIKE :kw OR LOWER(COALESCE(u.name, '')) LIKE :kw OR LOWER(b.department) LIKE :kw")
                     .append(" OR LOWER(COALESCE(d.order_no, '')) LIKE :kw OR LOWER(COALESCE(d.trade_no, '')) LIKE :kw")
                     .append(" OR LOWER(COALESCE(d.tracking_no, '')) LIKE :kw OR LOWER(COALESCE(d.product_info, '')) LIKE :kw")
-                    .append(" OR (b.customer_id IS NOT NULL AND (:allAccess = TRUE OR ").append(CUSTOMER_SCOPE_FOR_BUSINESS).append(") AND LOWER(c.name) LIKE :kw))");
+                    .append(" OR (b.customer_id IS NOT NULL AND (:allAccess = TRUE OR ").append(CUSTOMER_PII_VISIBLE_COND).append(") AND LOWER(c.name) LIKE :kw))");
         }
         String baseJoin = """
                 FROM crm_business b
@@ -1122,7 +1228,7 @@ public class CrmOperationsService {
                 LEFT JOIN crm_store_order_details d ON d.business_id = b.id
                 """ + where;
         String selectCols = "SELECT b.id, b.customer_id, CASE WHEN b.customer_id IS NULL THEN NULL WHEN :allAccess=TRUE OR "
-                + CUSTOMER_SCOPE_FOR_BUSINESS + " THEN c.name ELSE NULL END AS customer_name,\n" + """
+                + CUSTOMER_PII_VISIBLE_COND + " THEN c.name ELSE NULL END AS customer_name,\n" + """
                        b.kind, b.title, b.business_date, b.status,
                        COALESCE(b.recorded_by, b.owner_id) AS owner_id, u.name AS owner_name,
                        b.notes, b.department,
@@ -1141,8 +1247,9 @@ public class CrmOperationsService {
                 .param("limit", s).param("offset", (p - 1) * s);
 
         if (payment != null) {
-            countSpec = countSpec.param("payment", payment.name());
-            listSpec = listSpec.param("payment", payment.name());
+            String rebateScope = scopeParam(actor.rebateScope());
+            countSpec = countSpec.param("payment", payment.name()).param("rebateScope", rebateScope);
+            listSpec = listSpec.param("payment", payment.name()).param("rebateScope", rebateScope);
         }
         if (mallOnly != Boolean.TRUE && query != null && query.businessKind() != null) {
             countSpec = countSpec.param("bkind", query.businessKind().name());
@@ -1222,7 +1329,7 @@ public class CrmOperationsService {
                     business.notes(), business.imported(), business.department(), business.recordedBy(), business.recordedByName());
         }
 
-        boolean seeRebate = actor.canSeeRebateAmount();
+        boolean seeRebate = rebateVisibleForBusiness(actor, business);
         List<BusinessPayment> payments = seeRebate ? db.sql("""
                 SELECT status, SUM(amount) AS amount FROM (
                     SELECT status, amount FROM crm_revenue
@@ -1263,12 +1370,15 @@ public class CrmOperationsService {
                 SELECT u.id,u.name,u.department FROM crm_item_successors r JOIN users u ON r.user_id=u.id
                 WHERE r.business_id=?
                 """).param(id).query(Employee.class).optional().orElse(null);
-        boolean canEdit = business.kind() == BusinessKind.MALL_ORDER
+        boolean confidentialBlocked = business.customerId() != null && !actor.canSeeConfidential()
+                && db.sql("SELECT COUNT(*) FROM crm_customers WHERE id = ? AND tier = 'CONFIDENTIAL'")
+                        .param(business.customerId()).query(Long.class).single() > 0;
+        boolean canEdit = !confidentialBlocked && (business.kind() == BusinessKind.MALL_ORDER
                 ? (actor.hasPermission(Permission.MALL_ORDER_VIEW) && (canViewCustomer || actor.managementWrite()))
                 : (actor.hasPermission(Permission.SERVICE_ITEM_MANAGE) && (actor.managementWrite()
                     || canViewCustomer
                     || actor.id().equals(recorderId) || (successor != null && actor.id().equals(successor.id()))
-                    || (serviceItemScope(actor).equals("DEPARTMENT") && Objects.equals(actor.department(), business.department()))));
+                    || (serviceItemScope(actor).equals("DEPARTMENT") && Objects.equals(actor.department(), business.department())))));
 
         return new BusinessDetail(business, participants(id), canEdit, canViewCustomer, payments, responsible, storeOrder, successor);
     }
@@ -1294,10 +1404,14 @@ public class CrmOperationsService {
 
     public List<AppMallOrderExportRow> appMallOrdersForExport(Actor actor) {
         actor.require(Permission.MALL_ORDER_VIEW);
-        boolean seeLottery = actor.canSeeLotteryMetrics();
-        boolean seeRebate = actor.canSeeRebateAmount();
+        String rebateCond = "(:rebateScope = 'ALL' OR (b.customer_id IS NOT NULL AND (:canSeeConfidential = TRUE OR c.tier <> 'CONFIDENTIAL') AND "
+                + customerFieldScopeSql("c", "rebateScope") + "))";
+        String lotteryCond = "(:lotteryScope = 'ALL' OR (b.customer_id IS NOT NULL AND (:canSeeConfidential = TRUE OR c.tier <> 'CONFIDENTIAL') AND "
+                + customerFieldScopeSql("c", "lotteryScope") + "))";
         return bindMallScope(db.sql("""
-                SELECT CASE WHEN """ + " " + CUSTOMER_ACCESS_COND + " THEN TRUE ELSE FALSE END AS can_view_customer,\n" + """
+                SELECT CASE WHEN """ + " " + CUSTOMER_ACCESS_COND + " THEN TRUE ELSE FALSE END AS can_view_customer,\n"
+                + "       CASE WHEN " + rebateCond + " THEN TRUE ELSE FALSE END AS can_see_rebate,\n"
+                + "       CASE WHEN " + lotteryCond + " THEN TRUE ELSE FALSE END AS can_see_lottery,\n" + """
                        c.name AS user_name,
                        m.ends_on AS membership_ends_on, m.notes AS member_notes,
                        COALESCE(m.saved_amount, 0.00) AS member_saved_amount,
@@ -1318,15 +1432,19 @@ public class CrmOperationsService {
                     ORDER BY m2.ends_on DESC, m2.id LIMIT 1
                 )
                 WHERE """ + " " + MALL_ORDER_SCOPE + " ORDER BY d.ordered_at DESC, d.order_no"), actor)
+                .param("rebateScope", scopeParam(actor.rebateScope()))
+                .param("lotteryScope", scopeParam(actor.lotteryScope()))
                 .query((rs, rowNum) -> {
                     boolean canView = actor.hasPermission(Permission.CUSTOMER_MANAGE) && rs.getBoolean("can_view_customer");
+                    boolean rowRebate = rs.getBoolean("can_see_rebate");
+                    boolean rowLottery = rs.getBoolean("can_see_lottery");
                     return new AppMallOrderExportRow(
                             canView ? rs.getString("user_name") : "受保护客户",
                             rs.getObject("membership_ends_on", LocalDate.class),
-                            rs.getString("member_notes"),
-                            seeRebate ? rs.getBigDecimal("member_saved_amount") : null,
-                            seeLottery ? rs.getInt("activity_count") : null,
-                            seeLottery ? rs.getInt("missed_prize_count") : null,
+                            canView ? rs.getString("member_notes") : "",
+                            rowRebate ? rs.getBigDecimal("member_saved_amount") : null,
+                            rowLottery ? rs.getInt("activity_count") : null,
+                            rowLottery ? rs.getInt("missed_prize_count") : null,
                             rs.getString("order_no"),
                             canView ? rs.getString("consignee") : "",
                             canView ? rs.getString("phone") : "",
@@ -1335,11 +1453,11 @@ public class CrmOperationsService {
                             rs.getString("express_company"),
                             rs.getString("tracking_no"),
                             rs.getString("product_info"),
-                            seeRebate ? rs.getBigDecimal("order_amount") : null,
-                            seeRebate ? rs.getBigDecimal("paid_amount") : null,
+                            rowRebate ? rs.getBigDecimal("order_amount") : null,
+                            rowRebate ? rs.getBigDecimal("paid_amount") : null,
                             rs.getString("order_status_raw"),
                             toLocalDateTime(rs.getTimestamp("ordered_at")),
-                            seeRebate ? rs.getString("payment_status_raw") : null
+                            rowRebate ? rs.getString("payment_status_raw") : null
                     );
                 }).list();
     }
@@ -1446,7 +1564,7 @@ public class CrmOperationsService {
         return id;
     }
 
-    public record ExpiringMembership(String id, String customerId, LocalDate endsOn, String department) {}
+    public record ExpiringMembership(String id, String customerId, LocalDate endsOn, String department, String tier) {}
 
     @Scheduled(cron = "${pandora.crm.reminders-cron:0 0 9 * * *}", zone = "Asia/Shanghai")
     @Transactional
@@ -1456,7 +1574,7 @@ public class CrmOperationsService {
                 .query(String.class).list();
         LocalDate today = today();
         List<ExpiringMembership> expiring = db.sql("""
-                SELECT m.id, m.customer_id, m.ends_on, c.department
+                SELECT m.id, m.customer_id, m.ends_on, c.department, c.tier
                 FROM crm_memberships m
                 JOIN crm_customers c ON c.id = m.customer_id
                 WHERE m.active = TRUE AND m.ends_on BETWEEN ? AND ?
@@ -1469,18 +1587,27 @@ public class CrmOperationsService {
             db.sql("INSERT INTO crm_membership_reminders (membership_id, ends_on) VALUES (?, ?)")
                     .params(m.id(), m.endsOn()).update();
             Set<String> recipients = new LinkedHashSet<>(managers);
+            boolean confidential = "CONFIDENTIAL".equals(m.tier());
             db.sql("""
                     SELECT DISTINCT g.user_id FROM crm_customer_grants g
                     JOIN users u ON u.id = g.user_id
                     WHERE g.customer_id = ? AND u.enabled = TRUE
-                    """).param(m.customerId()).query(String.class).list().forEach(recipients::add);
+                      AND (? = FALSE OR EXISTS (
+                          SELECT 1 FROM crm_permission_grants cp
+                          WHERE cp.user_id = u.id AND cp.permission = 'CONFIDENTIAL_CUSTOMER_VIEW'
+                      ))
+                    """).params(m.customerId(), confidential).query(String.class).list().forEach(recipients::add);
             if (m.department() != null && !m.department().isBlank()) {
                 db.sql("""
                         SELECT DISTINCT u.id FROM users u
                         JOIN crm_permission_grants p ON p.user_id = u.id
                         WHERE u.enabled = TRUE AND u.department = ?
                           AND p.permission = 'CUSTOMER_MANAGE' AND p.data_scope IN ('DEPARTMENT', 'ALL')
-                        """).param(m.department()).query(String.class).list().forEach(recipients::add);
+                          AND (? = FALSE OR EXISTS (
+                              SELECT 1 FROM crm_permission_grants cp
+                              WHERE cp.user_id = u.id AND cp.permission = 'CONFIDENTIAL_CUSTOMER_VIEW'
+                          ))
+                        """).params(m.department(), confidential).query(String.class).list().forEach(recipients::add);
             }
             if (!recipients.isEmpty()) {
                 notifications.publish(new ArrayList<>(recipients), "membership-expiry", m.customerId(),
@@ -1491,25 +1618,32 @@ public class CrmOperationsService {
     }
 
     private JdbcClient.StatementSpec bindServiceScope(JdbcClient.StatementSpec spec, Actor actor) {
-        return spec.param("itemScope", serviceItemScope(actor))
-                .param("custScope", customerScopeForBusiness(actor))
+        return spec.param("hasServicePerm", actor.managementRead() || actor.hasPermission(Permission.SERVICE_ITEM_MANAGE))
+                .param("itemScope", serviceItemScope(actor))
+                .param("hasCustomerPerm", actor.managementRead() || actor.hasPermission(Permission.CUSTOMER_MANAGE))
+                .param("custScope", customerScope(actor))
                 .param("actor", actor.id())
                 .param("dept", actor.department())
                 .param("canSeeConfidential", actor.canSeeConfidential());
     }
 
     private JdbcClient.StatementSpec bindMallScope(JdbcClient.StatementSpec spec, Actor actor) {
-        return spec.param("orderScope", mallOrderScope(actor))
-                .param("custScope", customerScopeForBusiness(actor))
+        return spec.param("hasMallPerm", actor.managementRead() || actor.hasPermission(Permission.MALL_ORDER_VIEW))
+                .param("orderScope", mallOrderScope(actor))
+                .param("hasCustomerPerm", actor.managementRead() || actor.hasPermission(Permission.CUSTOMER_MANAGE))
+                .param("custScope", customerScope(actor))
                 .param("actor", actor.id())
                 .param("dept", actor.department())
                 .param("canSeeConfidential", actor.canSeeConfidential());
     }
 
     private JdbcClient.StatementSpec bindAllBizScope(JdbcClient.StatementSpec spec, Actor actor) {
-        return spec.param("itemScope", serviceItemScope(actor))
+        return spec.param("hasServicePerm", actor.managementRead() || actor.hasPermission(Permission.SERVICE_ITEM_MANAGE))
+                .param("itemScope", serviceItemScope(actor))
+                .param("hasMallPerm", actor.managementRead() || actor.hasPermission(Permission.MALL_ORDER_VIEW))
                 .param("orderScope", mallOrderScope(actor))
-                .param("custScope", customerScopeForBusiness(actor))
+                .param("hasCustomerPerm", actor.managementRead() || actor.hasPermission(Permission.CUSTOMER_MANAGE))
+                .param("custScope", customerScope(actor))
                 .param("actor", actor.id())
                 .param("dept", actor.department())
                 .param("canSeeConfidential", actor.canSeeConfidential());

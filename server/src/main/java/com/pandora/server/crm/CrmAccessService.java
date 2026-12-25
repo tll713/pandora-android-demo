@@ -109,6 +109,18 @@ public class CrmAccessService {
             return access.canSeeRebateAmount();
         }
 
+        public DataScope rebateScope() {
+            if (!canSeeRebateAmount()) return null;
+            if (managementWrite() || managementRead()) return DataScope.ALL;
+            return highestScope(Permission.REBATE_AMOUNT_VIEW, Permission.FINANCE_VIEW, Permission.FINANCE_MANAGE);
+        }
+
+        public DataScope lotteryScope() {
+            if (!canSeeLotteryMetrics()) return null;
+            if (isFounder()) return DataScope.ALL;
+            return scopeOf(Permission.LOTTERY_METRICS_VIEW);
+        }
+
         public boolean canManagePermissions() {
             return access.canManagePermissions();
         }
@@ -496,10 +508,19 @@ public class CrmAccessService {
         }
         if (customerIds != null && !customerIds.isEmpty()) {
             if (!actor.managementWrite()) {
+                if (!actor.hasPermission(Permission.CUSTOMER_MANAGE)) {
+                    throw forbidden();
+                }
                 for (String cid : customerIds) {
-                    String custDept = db.sql("SELECT department FROM crm_customers WHERE id = ?")
-                            .param(cid).query(String.class).optional().orElseThrow(() -> missing("客户"));
-                    if (!Objects.equals(custDept, targetDept)) {
+                    record CustMeta(String department, String tier) {}
+                    CustMeta meta = db.sql("SELECT department, tier FROM crm_customers WHERE id = ?")
+                            .param(cid).query((rs, r) -> new CustMeta(
+                                    rs.getString("department") == null ? "" : rs.getString("department"),
+                                    rs.getString("tier")
+                            )).optional().orElseThrow(() -> missing("客户"));
+                    if (!Objects.equals(meta.department(), targetDept)
+                            || ("CONFIDENTIAL".equals(meta.tier()) && !actor.canSeeConfidential())
+                            || !canAccessCustomerByScope(actor, cid, meta.department())) {
                         throw forbidden();
                     }
                 }

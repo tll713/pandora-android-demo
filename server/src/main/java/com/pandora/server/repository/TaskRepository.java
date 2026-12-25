@@ -12,6 +12,7 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -39,11 +40,12 @@ public interface TaskRepository extends JpaRepository<Task, String> {
     @Query("""
             SELECT t FROM Task t WHERE t.deleted = false AND (t.creatorId = :userId OR EXISTS (
                 SELECT o FROM TaskOwner o WHERE o.task = t AND (o.user.id = :userId OR
-                    (o.user.department = :department AND (:departmentManager = true OR o.user.role = :employeeRole)))
+                    (o.user.department = :department AND ((:departmentManager = true AND o.user.role IN :managerRoles) OR o.user.role = :employeeRole)))
             ))
             """)
     List<Task> findVisibleToCreatorOrDepartmentOwner(@Param("userId") String userId, @Param("department") String department,
                                                        @Param("departmentManager") boolean departmentManager,
+                                                       @Param("managerRoles") Collection<User.Role> managerRoles,
                                                        @Param("employeeRole") User.Role employeeRole);
     
     @EntityGraph(attributePaths = {"owners", "owners.user"})

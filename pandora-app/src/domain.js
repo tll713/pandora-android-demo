@@ -64,12 +64,13 @@ export function isValidDate(v) {
 export const isDeptManager = u => ['部门主管', '部门负责人', 'DEPT_MANAGER'].includes(u?.role);
 export const isTeamLead = u => ['团队长', 'TEAM_LEAD'].includes(u?.role);
 const isEmployee = u => ['员工', 'EMPLOYEE'].includes(u?.role);
-// 日志可见范围：创始人/管理员看全部；部门负责人看本部门；团队长只看本部门员工；员工只看自己
+const isDeptVisibleRole = u => isDeptManager(u) || isTeamLead(u) || isEmployee(u);
+// 日志可见范围：创始人/管理员看全部；部门负责人看本部门主管/团队长/员工；团队长只看本部门员工；员工只看自己
 export function canViewLog(u, authorId) {
   const author = userById(authorId);
   if (!u || !author) return false;
   if (isGlobal(u) || u.id === authorId) return true;
-  if (isDeptManager(u)) return author.department === u.department;
+  if (isDeptManager(u)) return author.department === u.department && isDeptVisibleRole(author);
   if (isTeamLead(u)) return author.department === u.department && isEmployee(author);
   return false;
 }

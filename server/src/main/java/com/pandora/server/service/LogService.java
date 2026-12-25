@@ -61,25 +61,30 @@ public class LogService {
         return all.stream().filter(l -> l.getDate().isBefore(before)).collect(Collectors.toList());
     }
 
-    // 创始人/管理员可查看所有人日志；部门负责人只看本部门；团队长只看本部门员工；员工/股东只看自己
+    private static final Set<User.Role> DEPT_VISIBLE_ROLES = Set.of(
+            User.Role.DEPT_MANAGER, User.Role.TEAM_LEAD, User.Role.EMPLOYEE);
+
+    // 创始人/管理员可查看所有人日志；部门负责人只看本部门管理线及员工；团队长只看本部门员工；员工/股东只看自己
     public boolean canViewLog(User user, String authorId) {
         if (user == null || authorId == null) return false;
         if (user.isGlobal() || user.getId().equals(authorId)) return true;
         if (!user.isManager()) return false;
         return userRepository.findById(authorId)
                 .map(author -> Objects.equals(user.getDepartment(), author.getDepartment())
-                        && (user.getRole() != User.Role.TEAM_LEAD || author.getRole() == User.Role.EMPLOYEE))
+                        && (user.getRole() == User.Role.DEPT_MANAGER
+                            ? DEPT_VISIBLE_ROLES.contains(author.getRole())
+                            : author.getRole() == User.Role.EMPLOYEE))
                 .orElse(false);
     }
 
-    // 团队长只纳入本部门员工，不包含部门负责人和其他团队长
+    // 部门负责人仅纳入本部门主管/团队长/员工；团队长只纳入本部门员工
     private Set<String> visibleAuthorIds(User user) {
         Set<String> ids = new HashSet<>();
         ids.add(user.getId());
-        boolean employeesOnly = user.getRole() == User.Role.TEAM_LEAD;
+        boolean isDeptManager = user.getRole() == User.Role.DEPT_MANAGER;
         userRepository.findAll().stream()
                 .filter(member -> Objects.equals(user.getDepartment(), member.getDepartment()))
-                .filter(member -> !employeesOnly || member.getRole() == User.Role.EMPLOYEE)
+                .filter(member -> isDeptManager ? DEPT_VISIBLE_ROLES.contains(member.getRole()) : member.getRole() == User.Role.EMPLOYEE)
                 .map(User::getId)
                 .forEach(ids::add);
         return ids;

@@ -79,6 +79,14 @@ public class WriteReceiptService {
         }
     }
 
+    public int clearByResourceId(String resourceId) {
+        if (resourceId == null || resourceId.isBlank()) return 0;
+        Long exists = db.sql("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE LOWER(TABLE_NAME) = 'write_receipts'")
+                .query(Long.class).single();
+        if (exists == null || exists == 0) return 0;
+        return db.sql("DELETE FROM write_receipts WHERE resource_id = ?").param(resourceId).update();
+    }
+
     @Scheduled(fixedDelay = 3600000)
     public int removeExpired() {
         return db.sql("DELETE FROM write_receipts WHERE created_at <= ?")

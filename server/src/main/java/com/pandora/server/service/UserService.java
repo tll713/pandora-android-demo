@@ -39,6 +39,12 @@ public class UserService {
     private final JdbcClient jdbcClient;
     private final FileStorageService fileStorageService;
     private final CrmAccessService crmAccessService;
+    private NotificationStreamRegistry streamRegistry;
+
+    @Autowired(required = false)
+    void configureStreamRegistry(NotificationStreamRegistry streamRegistry) {
+        this.streamRegistry = streamRegistry;
+    }
 
     public UserService(UserRepository userRepository, PasswordEncoder passwordEncoder, EntityManager entityManager) {
         this(userRepository, passwordEncoder, entityManager, null, null, null);
@@ -79,6 +85,7 @@ public class UserService {
             throw new IllegalArgumentException("新密码不能与原密码相同");
         user.setPasswordHash(passwordEncoder.encode(newPassword));
         userRepository.save(user);
+        disconnectStreamsAfterCommit(user.getId());
     }
 
     @Transactional
@@ -192,6 +199,7 @@ public class UserService {
         target.setEnabled(false);
         target.setAuthVersion(target.getAuthVersion() + 1);
         userRepository.saveAndFlush(target);
+        disconnectStreamsAfterCommit(id);
         User successor = successorId == null ? null : userRepository.findById(successorId).orElse(null);
         repairReviewerAssignments(target, successor);
         return crmAccessService == null ? 0 : crmAccessService.revokeAllForOffboard(id);
@@ -243,6 +251,7 @@ public class UserService {
         target.setAuthVersion(target.getAuthVersion() + 1);
         User saved = userRepository.saveAndFlush(target);
         if (disabling || orgChanged) {
+            disconnectStreamsAfterCommit(id);
             repairReviewerAssignments(target, null);
             if (crmAccessService != null) {
                 if (disabling) crmAccessService.revokeAllForOffboard(id);
@@ -420,6 +429,22 @@ public class UserService {
         target.setPasswordHash(passwordEncoder.encode(password));
         target.setAuthVersion(target.getAuthVersion() + 1);
         userRepository.save(target);
+        disconnectStreamsAfterCommit(id);
+    }
+
+    private void disconnectStreamsAfterCommit(String userId) {
+        if (streamRegistry == null || userId == null) return;
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            streamRegistry.disconnectUser(userId);
+                        }
+                    });
+        } else {
+            streamRegistry.disconnectUser(userId);
+        }
     }
 
 }

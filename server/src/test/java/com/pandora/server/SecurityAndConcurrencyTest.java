@@ -33,6 +33,7 @@ class SecurityAndConcurrencyTest {
     @Autowired ObjectMapper json;
     @Autowired UserRepository users;
     @Autowired TaskRepository tasks;
+    @Autowired TaskOwnerRepository taskOwners;
     @Autowired TaskHistoryRepository taskHistory;
     @Autowired ChangeRequestRepository requests;
     @Autowired TaskService service;
@@ -521,6 +522,76 @@ class SecurityAndConcurrencyTest {
         assertThrows(IllegalArgumentException.class, () -> service.reviewTaskChange(employee, hidden.getId(), true, ""));
         ChangeRequest legacy = service.requestTaskChange(admin, "create", values("未指定申请"), null);
         assertFalse(service.canReviewRequest(employee, legacy));
+    }
+
+    @Test
+    void deptManagerCannotSeeSameDeptFounderAdminOrPartnerTasksAndLogs() {
+        String dept = "隔离部-" + UUID.randomUUID().toString().substring(0, 6);
+        User mgr = member(User.Role.DEPT_MANAGER, dept);
+        User peerMgr = member(User.Role.DEPT_MANAGER, dept);
+        User lead = member(User.Role.TEAM_LEAD, dept);
+        User emp = member(User.Role.EMPLOYEE, dept);
+        User deptFounder = founder;
+        User deptAdmin = admin;
+        deptFounder.setDepartment(dept);
+        deptAdmin.setDepartment(dept);
+        users.saveAllAndFlush(List.of(deptFounder, deptAdmin));
+        User deptPartner = member(User.Role.OPERATIONS_PARTNER, dept);
+
+        List<User> visible = List.of(peerMgr, lead, emp);
+        List<User> hidden = List.of(deptFounder, deptAdmin, deptPartner);
+        Map<String, String> taskByUser = new HashMap<>();
+        for (User owner : java.util.stream.Stream.concat(visible.stream(), hidden.stream()).toList()) {
+            if (owner.getRole() == User.Role.ADMIN) {
+                Task t = new Task();
+                t.setId("t-admin-" + UUID.randomUUID().toString().substring(0, 8));
+                t.setTitle("任务-" + owner.getRole());
+                t.setDetail("隔离校验");
+                t.setPriority(Task.Priority.MEDIUM);
+                java.time.LocalDateTime due = java.time.LocalDateTime.parse("2027-01-10T18:00");
+                t.setStartAt(due);
+                t.setDueAt(due);
+                t.setStatus(Task.Status.TODO);
+                t.setCreatorId(deptFounder.getId());
+                t.setRevision(1);
+                t.setDeleted(false);
+                t.setCreatedAt(java.time.LocalDateTime.now());
+                tasks.saveAndFlush(t);
+                taskOwners.saveAndFlush(new TaskOwner(t, owner));
+                taskByUser.put(owner.getId(), t.getId());
+            } else {
+                Map<String, Object> input = Map.of("title", "任务-" + owner.getRole(), "owners", List.of(owner.getId()),
+                        "dueAt", "2027-01-10T18:00", "priority", "medium");
+                ChangeRequest r = service.requestTaskChange(deptAdmin, "create", input, null);
+                service.reviewTaskChange(deptFounder, r.getId(), true, "");
+                taskByUser.put(owner.getId(), r.getTaskId());
+            }
+            logs.saveLog(owner, Map.of("date", LocalDate.now().toString(), "content", "日志-" + owner.getRole()), null);
+        }
+
+        Set<String> visibleTaskIds = service.getVisibleTasks(mgr).stream()
+                .map(Task::getId).collect(java.util.stream.Collectors.toSet());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> searchItems = (List<Map<String, Object>>) service
+                .searchTasks(mgr, "all", null, null, null, null, 1, 50).get("items");
+        Set<String> searchTaskIds = searchItems.stream().map(m -> (String) m.get("id")).collect(java.util.stream.Collectors.toSet());
+        Set<String> visibleLogAuthors = logs.getVisibleLogs(mgr).stream()
+                .map(WorkLog::getAuthorId).collect(java.util.stream.Collectors.toSet());
+
+        for (User target : visible) {
+            assertTrue(service.canSeeUser(mgr, target.getId()), "should see " + target.getRole());
+            assertTrue(visibleTaskIds.contains(taskByUser.get(target.getId())));
+            assertTrue(searchTaskIds.contains(taskByUser.get(target.getId())));
+            assertTrue(logs.canViewLog(mgr, target.getId()));
+            assertTrue(visibleLogAuthors.contains(target.getId()));
+        }
+        for (User target : hidden) {
+            assertFalse(service.canSeeUser(mgr, target.getId()), "must hide " + target.getRole());
+            assertFalse(visibleTaskIds.contains(taskByUser.get(target.getId())));
+            assertFalse(searchTaskIds.contains(taskByUser.get(target.getId())));
+            assertFalse(logs.canViewLog(mgr, target.getId()));
+            assertFalse(visibleLogAuthors.contains(target.getId()));
+        }
     }
 
     private List<Boolean> race(Callable<?> first, Callable<?> second) throws Exception {

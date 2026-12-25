@@ -153,7 +153,7 @@ public class CrmStoreSyncService {
             Cursor cursor = initialCursor;
             for (int fetched = 0; ; fetched++) {
                 if (fetched >= properties.getMaxPages()) throw invalid("商城同步超过单批最大页数，请重试继续拉取");
-                Page page = client.fetch(cursor);
+                Page page = client.fetch(cursor, fetched == 0);
                 if (page == null || page.items() == null) throw new IOException("商城同步接口未返回有效分页数据");
                 Cursor next = page.cursor() != null ? page.cursor() : cursor;
                 if (page.hasMore() && (next == null || cursor != null && compare(next, cursor) <= 0))

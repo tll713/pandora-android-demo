@@ -12,8 +12,11 @@ await page.addInitScript(() => {
     attest(challenge) { return JSON.stringify({ challenge, signature: 'fixture' }); },
     activate() { return true; },
     proof(method, path, digest, key) { return JSON.stringify({ session: 'fixture', nonce: method + ':' + path, signature: digest + ':' + key }); },
-    clear() {},
-    saveTemplate(base64) { window.fixtureTemplate = base64; },
+    clear() { window.fixtureClearedCount = (window.fixtureClearedCount || 0) + 1; },
+    saveTemplate(base64) {
+      if (arguments.length !== 1) throw new Error('saveTemplate expects 1 argument, got ' + arguments.length);
+      window.fixtureTemplate = base64;
+    },
     saveExport(base64, name) { window.fixtureExport = { base64, name }; }
   };
 });
@@ -23,6 +26,7 @@ const admin = { id: 'admin', name: '系统管理员', department: '管理中心'
 const operator = { id: 'lin', name: '林予安', department: '产品设计部', role: 'EMPLOYEE' };
 const employee = { id: 'ordinary', name: '普通员工', department: '市场运营部', role: 'EMPLOYEE' };
 let current = admin, count = 16, invalidUpload = true, dropped = true, authorizationExpired = false;
+let failCrmAccess = false, failAuthMe = false, failDirectory = false;
 const customers = [{
   id: 'id-1', name: '<img src=x onerror=alert(1)> 参访客户', type: 'PERSON', tier: 'VIP',
   department: '产品设计部', phone: '01234567', ownerName: '林予安',
@@ -54,7 +58,7 @@ await page.route('**/api/**', async route => {
   const path = url.pathname.slice(4);
   const json = (data, status = 200) => route.fulfill({ json: data, status });
   if (path === '/auth/login') return json({ token: 'test-' + current.id, user: current });
-  if (path === '/auth/me') return json(current);
+  if (path === '/auth/me') return failAuthMe ? json({ error: '登录已过期' }, 401) : json(current);
   if (path === '/workspace') {
     return json({
       user: current,
@@ -66,6 +70,7 @@ await page.route('**/api/**', async route => {
   }
   if (path === '/calendar/metadata') return json({ year: Number(url.searchParams.get('year')), published: false, holidays: {}, solarTerms: {} });
   if (path === '/crm/access') {
+    if (failCrmAccess) return json({ error: '服务暂不可用' }, 500);
     if (current === founder) {
       return json({
         managementWrite: true, managementRead: true, canManagePermissions: true, canDelegateDepartment: false,
@@ -92,6 +97,7 @@ await page.route('**/api/**', async route => {
     }
     return json({ permissions: [], scopes: {} });
   }
+  if (path === '/directory') return failDirectory ? json({ error: '登录已过期' }, 401) : json([founder, admin, operator, employee]);
   if (path === '/crm/participation/me') {
     return json([{ businessId: 'biz-salon', businessNumber: 'SX-SAMPLE', kind: 'SALON', status: 'COMPLETED', businessDate: '2026-12-04', responsible: true, title: '线下沙龙专场', canOpenDetail: false }]);
   }
@@ -507,6 +513,21 @@ try {
   await crmRoot.getByText('ORD-APP-001', { exact: true }).waitFor();
   assert.equal(await crmRoot.getByText('¥299.00').count(), 0);
   await crmRoot.getByText(/返还及订单金额字段已隐藏/).waitFor();
+
+  // Verify 401 logout clears CRM accessInfo & Android KeyStore even without page reload
+  await page.evaluate(() => { window.fixtureClearedCount = 0; });
+  failDirectory = true;
+  failAuthMe = true;
+  failCrmAccess = true;
+  await page.locator('.nav [data-route=calendar]').click();
+  await page.locator('[data-task-view=directory]').click();
+  await page.locator('[data-form=login]').waitFor({ state: 'visible' });
+  assert.ok(await page.evaluate(() => window.fixtureClearedCount >= 1));
+  failDirectory = false;
+  failAuthMe = false;
+  await login(employee);
+  assert.equal(await page.locator('[data-task-view=crm]').count(), 0);
+  failCrmAccess = false;
 
   // Switch to ordinary employee: no 客户管理 nav tab, 「我的事项参与」 shows SX-SAMPLE
   await page.evaluate(() => localStorage.clear());

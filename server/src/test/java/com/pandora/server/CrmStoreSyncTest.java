@@ -33,6 +33,7 @@ import java.util.Map;
 
 import static com.pandora.server.crm.CrmStoreSyncClient.*;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.when;
@@ -101,7 +102,7 @@ class CrmStoreSyncTest {
         Item order = order("pages-order", "pages-member", t2, 1);
         Cursor firstCursor = new Cursor(t2, "pages-order");
         Cursor target = new Cursor(t3, "pages-member");
-        when(client.fetch(nullable(Cursor.class))).thenReturn(
+        when(client.fetch(nullable(Cursor.class), anyBoolean())).thenReturn(
                 new Page(List.of(order, memberV1), firstCursor, true),
                 new Page(List.of(memberV2), target, false));
 
@@ -122,7 +123,7 @@ class CrmStoreSyncTest {
         assertEquals(2, count("crm_store_sync_state", source));
 
         reset(client);
-        when(client.fetch(nullable(Cursor.class))).thenReturn(new Page(List.of(memberV2, order), target, false));
+        when(client.fetch(nullable(Cursor.class), anyBoolean())).thenReturn(new Page(List.of(memberV2, order), target, false));
         SyncBatch repeated = run(source);
         assertEquals("SUCCEEDED", repeated.status());
         assertEquals(0, repeated.appliedCount());
@@ -189,7 +190,7 @@ class CrmStoreSyncTest {
     @Test
     void resumesFailedFetchWithoutAdvancingCursor() throws Exception {
         String source = "sync-fetch-retry";
-        when(client.fetch(nullable(Cursor.class))).thenThrow(new java.io.IOException("private-merchant-marker"));
+        when(client.fetch(nullable(Cursor.class), anyBoolean())).thenThrow(new java.io.IOException("private-merchant-marker"));
 
         SyncBatch failed = run(source);
 
@@ -327,9 +328,62 @@ class CrmStoreSyncTest {
         return sync.syncNow(admin());
     }
 
+    @Test
+    void httpClientAppliesOverlapOnlyOnInitialPage() throws Exception {
+        List<String> queries = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        OffsetDateTime t1 = OffsetDateTime.parse("2026-11-23T10:00:00Z");
+        OffsetDateTime t2 = t1.plusMinutes(5);
+        String page1Json = json.writeValueAsString(Map.of(
+                "items", List.of(),
+                "cursor", Map.of("updatedAt", t2.toString(), "externalId", "ord-2"),
+                "hasMore", true));
+        String page2Json = json.writeValueAsString(Map.of(
+                "items", List.of(),
+                "cursor", Map.of("updatedAt", t2.plusMinutes(1).toString(), "externalId", "ord-3"),
+                "hasMore", false));
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            server.createContext("/sync", exchange -> {
+                queries.add(exchange.getRequestURI().getRawQuery());
+                byte[] body = (queries.size() == 1 ? page1Json : page2Json).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) {
+                    out.write(body);
+                }
+            });
+            server.start();
+            CrmStoreSyncProperties props = new CrmStoreSyncProperties();
+            props.setEndpoint("http://127.0.0.1:" + server.getAddress().getPort() + "/sync");
+            props.setOverlapSeconds(30);
+            props.setPageSize(2);
+            props.setTimeoutSeconds(5);
+            var ctor = Class.forName("com.pandora.server.crm.HttpCrmStoreSyncClient")
+                    .getDeclaredConstructor(CrmStoreSyncProperties.class, ObjectMapper.class);
+            ctor.setAccessible(true);
+            CrmStoreSyncClient httpClient = (CrmStoreSyncClient) ctor.newInstance(props, json);
+
+            Cursor initial = new Cursor(t1, "ord-1");
+            Page first = httpClient.fetch(initial, true);
+            assertTrue(first.hasMore());
+            assertEquals(new Cursor(t2, "ord-2"), first.cursor());
+            httpClient.fetch(first.cursor(), false);
+
+            assertEquals(2, queries.size());
+            String q1 = java.net.URLDecoder.decode(queries.get(0), java.nio.charset.StandardCharsets.UTF_8);
+            String q2 = java.net.URLDecoder.decode(queries.get(1), java.nio.charset.StandardCharsets.UTF_8);
+            assertTrue(q1.contains("updatedSince=" + t1.minusSeconds(30)), "initial page should subtract overlap: " + q1);
+            assertFalse(q1.contains("afterId="), "initial overlapped page must omit afterId: " + q1);
+            assertTrue(q2.contains("updatedSince=" + t2), "continuation page must keep exact updatedAt: " + q2);
+            assertTrue(q2.contains("afterId=ord-2"), "continuation page must carry afterId: " + q2);
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private void respond(Page page) throws Exception {
         reset(client);
-        when(client.fetch(nullable(Cursor.class))).thenReturn(page);
+        when(client.fetch(nullable(Cursor.class), anyBoolean())).thenReturn(page);
     }
 
     private CrmAccessService.Actor admin() {

@@ -98,6 +98,33 @@ test('overdue calculation uses minutes and ignores completed tasks', () => {
   assert.equal(isOverdue({...own,status:'done'}, '2026-10-15T10:00'), false);
 });
 
+test('department manager only sees same-dept manager, team lead, and employee roles', () => {
+  const extras = [
+    { id: 'peer-mgr', name: '同部主管', role: 'DEPT_MANAGER', department: '产品设计部' },
+    { id: 'same-founder', name: '同部创始人', role: 'FOUNDER', department: '产品设计部' },
+    { id: 'same-admin', name: '同部管理员', role: 'ADMIN', department: '产品设计部' },
+    { id: 'same-sh', name: '同部股东', role: 'SHAREHOLDER', department: '产品设计部' },
+    { id: 'same-partner', name: '同部合伙人', role: 'PARTNER', department: '产品设计部' },
+    { id: 'same-ops-p', name: '同部运营合伙人', role: 'OPERATIONS_PARTNER', department: '产品设计部' },
+    { id: 'same-res-p', name: '同部资源合伙人', role: 'RESOURCE_PARTNER', department: '产品设计部' }
+  ];
+  const saved = USERS.length;
+  USERS.push(...extras);
+  try {
+    assert.equal(canSeeUser(manager, 'peer-mgr'), true);
+    assert.equal(canSeeUser(manager, 'zhou'), true);
+    assert.equal(canSeeUser(manager, 'lin'), true);
+    for (const u of extras.slice(1)) {
+      assert.equal(canSeeUser(manager, u.id), false, `${u.role} must be hidden from DEPT_MANAGER`);
+      assert.equal(canSeeTask(manager, task({ id: `t-${u.id}`, owners: [u.id], creator: u.id })), false);
+    }
+    const db = { logs: extras.map(u => ({ id: `l-${u.id}`, author: u.id })) };
+    assert.deepEqual(visibleLogs(db, manager).map(l => l.id), ['l-peer-mgr']);
+  } finally {
+    USERS.length = saved;
+  }
+});
+
 test('task intervals include both boundaries and preserve legacy start fallback', () => {
   const own = task();
   for (const date of ['2026-10-12','2026-10-15']) assert.equal(taskOccursOn(own,date), true);

@@ -23,6 +23,10 @@ public interface CrmStoreSyncClient {
     record Page(List<Item> items, Cursor cursor, boolean hasMore) {}
 
     Page fetch(Cursor cursor) throws IOException, InterruptedException;
+
+    default Page fetch(Cursor cursor, boolean initialPage) throws IOException, InterruptedException {
+        return fetch(cursor);
+    }
 }
 
 @Component
@@ -39,13 +43,24 @@ class HttpCrmStoreSyncClient implements CrmStoreSyncClient {
 
     @Override
     public Page fetch(Cursor cursor) throws IOException, InterruptedException {
+        return fetch(cursor, true);
+    }
+
+    @Override
+    public Page fetch(Cursor cursor, boolean initialPage) throws IOException, InterruptedException {
         if (properties.getEndpoint().isBlank()) throw new IOException("未配置商城同步接口 PANDORA_STORE_SYNC_ENDPOINT");
         StringBuilder url = new StringBuilder(properties.getEndpoint());
         url.append(properties.getEndpoint().contains("?") ? '&' : '?');
         append(url, "limit", Integer.toString(properties.getPageSize()));
         if (cursor != null) {
-            append(url, "updatedSince", cursor.updatedAt().minusSeconds(properties.getOverlapSeconds()).toString());
-            if (!cursor.externalId().isBlank()) append(url, "afterId", cursor.externalId());
+            if (initialPage && properties.getOverlapSeconds() > 0) {
+                append(url, "updatedSince", cursor.updatedAt().minusSeconds(properties.getOverlapSeconds()).toString());
+            } else {
+                append(url, "updatedSince", cursor.updatedAt().toString());
+                if (cursor.externalId() != null && !cursor.externalId().isBlank()) {
+                    append(url, "afterId", cursor.externalId());
+                }
+            }
         }
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(url.toString()))
                 .timeout(Duration.ofSeconds(properties.getTimeoutSeconds())).GET();

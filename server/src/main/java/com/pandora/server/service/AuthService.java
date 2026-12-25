@@ -113,12 +113,30 @@ public class AuthService {
         }
     }
 
-    public void revoke(String logoutToken) {
+    public String extractSessionId(String token) {
+        if (token == null || token.isBlank()) return null;
+        try {
+            var claims = Jwts.parser().verifyWith(secretKey).build()
+                    .parseSignedClaims(token).getPayload();
+            if (claims.get("purpose") != null) return null;
+            return claims.getId();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public boolean isSessionRevoked(String sessionId) {
+        if (sessionId == null || sessionId.isBlank() || sessions == null) return false;
+        return sessions.sql("SELECT COUNT(*) FROM revoked_sessions WHERE session_id=?")
+                .param(sessionId).query(Long.class).single() != 0;
+    }
+
+    public String revoke(String logoutToken) {
         io.jsonwebtoken.Claims claims;
         try {
             claims = Jwts.parser().verifyWith(secretKey).build().parseSignedClaims(logoutToken).getPayload();
         } catch (io.jsonwebtoken.ExpiredJwtException expired) {
-            return;
+            return null;
         } catch (io.jsonwebtoken.JwtException | IllegalArgumentException invalid) {
             throw new IllegalArgumentException("退出凭据无效");
         }
@@ -128,6 +146,7 @@ public class AuthService {
                 INSERT INTO revoked_sessions (session_id, expires_at) VALUES (?, ?)
                 ON DUPLICATE KEY UPDATE session_id=session_id
                 """).params(claims.getId(), new java.sql.Timestamp(claims.getExpiration().getTime())).update();
+        return claims.getId();
     }
 
     private String credentialStamp(User user) {

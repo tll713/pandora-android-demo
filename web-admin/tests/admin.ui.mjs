@@ -414,6 +414,11 @@ try {
   // Dynamic permissions for lin + Admin cannot assign LOTTERY_METRICS_VIEW
   await page.locator('[data-action=crm-perms][data-id=lin]').click();
   assert.equal(await page.locator('#crm-perms-form [name="perm_LOTTERY_METRICS_VIEW"]').count(), 0);
+  for (const p of ['FINANCE_VIEW', 'FINANCE_MANAGE', 'HR_ONBOARDING', 'MALL_IMPORT']) {
+    assert.equal(await page.locator('#crm-perms-form [name="scope_' + p + '"]').inputValue(), 'ALL');
+  }
+  assert.equal(await page.locator('#crm-perms-form [name="scope_CUSTOMER_MANAGE"]').inputValue(), 'ASSIGNED');
+  assert.equal(await page.locator('#crm-perms-form [name="scope_SERVICE_ITEM_MANAGE"]').inputValue(), 'ASSIGNED');
   await page.locator('#crm-perms-form [name="perm_CUSTOMER_MANAGE"]').check();
   await page.locator('#crm-perms-form [name="perm_SERVICE_ITEM_MANAGE"]').check();
   await page.locator('[name=cust_before]').uncheck();
@@ -517,9 +522,12 @@ try {
   assert.doesNotMatch(await page.locator('#dialog-content dl').innerText(), /收货人|手机号|收货地址/);
   await close();
 
-  // Revenue 4 sources: SERVICE_ITEM + MEMBERSHIP_FEE
+  // Revenue 4 sources: SERVICE_ITEM (no title PII in choice list) + MEMBERSHIP_FEE
   await go('营收台账'); await waitReload();
   await page.getByRole('button', { name: '登记营收', exact: true }).click();
+  await page.locator('#crm-form [name=businessId]').waitFor();
+  const bizOptions = await page.locator('#crm-form [name=businessId] option').allTextContents();
+  assert.ok(bizOptions.some(text => text.includes('SX-SALON1') && !/null|undefined/i.test(text)));
   await page.locator('#crm-form [name=sourceType]').selectOption('MEMBERSHIP_FEE');
   await page.locator('#crm-form [name=customerId]').fill('customer-1');
   await page.locator('#crm-form [name=amount]').fill('2980.00');
@@ -534,13 +542,23 @@ try {
   await page.locator('#crm-store-import-result').getByText(/新增会员 2 条.*新增订单 3 条/).waitFor();
   await page.getByRole('button', { name: '立即同步线上商城', exact: true }).click(); await waitReload();
 
+  // Admin sees re-enable checkbox when editing a disabled member
+  await go('人事与账号'); await waitReload();
+  await page.locator('[data-action=crm-edit-member][data-id=chen]').click();
+  assert.equal(await page.locator('#crm-member-form [name=enabled]').count(), 1);
+  await close();
+
   assignedGrants.set('lin', [{ permission: 'HR_ONBOARDING', dataScope: 'ALL' }]);
   await page.locator('[data-action=logout]').click(); await login('林予安'); await waitReload();
   await page.locator('[data-action=crm-edit-member][data-id=zhou]').waitFor();
-  for (const id of ['admin', 'founder', 'manager', 'shareholder']) {
+  for (const id of ['admin', 'founder', 'manager', 'shareholder', 'lin']) {
     assert.equal(await page.locator('[data-action=crm-edit-member][data-id=' + id + ']').count(), 0);
+    assert.equal(await page.locator('[data-action=crm-suspend][data-id=' + id + ']').count(), 0);
     assert.equal(await page.locator('[data-action=crm-offboard][data-id=' + id + ']').count(), 0);
   }
+  await page.locator('[data-action=crm-edit-member][data-id=chen]').click();
+  assert.equal(await page.locator('#crm-member-form [name=enabled]').count(), 0);
+  await close();
   await page.locator('[data-action=crm-edit-member][data-id=zhou]').click();
   assert.equal(await page.locator('#crm-member-form [name=department]').isEditable(), false);
   assert.deepEqual(await page.locator('#crm-member-form [name=role] option').allTextContents(),

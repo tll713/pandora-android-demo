@@ -150,7 +150,10 @@ public class ApiController {
     @PostMapping("/auth/logout")
     public ResponseEntity<?> logout(@RequestBody Map<String, String> body) {
         try {
-            authService.revoke(body.get("logoutToken"));
+            String sessionId = authService.revoke(body.get("logoutToken"));
+            if (streamRegistry != null && sessionId != null) {
+                streamRegistry.disconnectSession(sessionId);
+            }
             return ResponseEntity.noContent().build();
         } catch (IllegalArgumentException invalid) {
             return ResponseEntity.badRequest().body(Map.of("error", invalid.getMessage()));
@@ -294,12 +297,16 @@ public class ApiController {
     }
 
     @PostMapping("/notifications/stream-ticket")
-    public ResponseEntity<?> notificationStreamTicket(@AuthenticationPrincipal UserDetails ud) {
+    public ResponseEntity<?> notificationStreamTicket(@AuthenticationPrincipal UserDetails ud,
+                                                        jakarta.servlet.http.HttpServletRequest request) {
         if (ud == null) return ResponseEntity.status(401).body(Map.of("error", "未登录"));
         if (streamRegistry == null) return ResponseEntity.status(503).body(Map.of("error", "实时通知流未启用"));
+        String authHeader = request.getHeader("Authorization");
+        String rawToken = (authHeader != null && authHeader.startsWith("Bearer ")) ? authHeader.substring(7) : null;
+        String sessionId = authService.extractSessionId(rawToken);
         return ResponseEntity.ok()
                 .header(org.springframework.http.HttpHeaders.CACHE_CONTROL, "no-store")
-                .body(Map.of("ticket", streamRegistry.issueTicket(ud.getUsername())));
+                .body(Map.of("ticket", streamRegistry.issueTicket(ud.getUsername(), sessionId)));
     }
 
     @GetMapping(value = "/notifications/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
@@ -310,13 +317,18 @@ public class ApiController {
             throw new org.springframework.web.server.ResponseStatusException(
                     org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE, "实时通知流未启用");
         }
-        String userId = streamRegistry.consumeTicket(ticket);
-        if (userId == null) {
+        NotificationStreamRegistry.ConsumedTicket consumed = streamRegistry.consumeTicketDetails(ticket);
+        if (consumed == null) {
             throw new org.springframework.web.server.ResponseStatusException(
                     org.springframework.http.HttpStatus.UNAUTHORIZED, "通知流票据无效或已过期");
         }
+        if (authService.isSessionRevoked(consumed.sessionId())
+                || userRepository.findById(consumed.userId()).filter(User::isOrganizationMember).isEmpty()) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.UNAUTHORIZED, "登录状态已失效");
+        }
         response.setHeader(org.springframework.http.HttpHeaders.CACHE_CONTROL, "no-store");
-        return streamRegistry.subscribe(userId);
+        return streamRegistry.subscribe(consumed.userId(), consumed.sessionId());
     }
 
     // ============ 每日事项 ============

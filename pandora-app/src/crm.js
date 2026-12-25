@@ -94,6 +94,7 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
 
   let rootEl = null;
   let accessInfo = null;
+  let accessToken = '';
   let sessionId = '';
   let enrolling = null;
   let navStack = [];
@@ -167,15 +168,26 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
   }
 
   async function updateAccess() {
-    if (!token()) {
+    const currentToken = token();
+    if (!currentToken) {
       accessInfo = null;
+      accessToken = '';
       return null;
+    }
+    if (accessToken && accessToken !== currentToken) {
+      accessInfo = null;
     }
     try {
       const raw = await api('/crm/access');
+      if (token() !== currentToken) return null;
       accessInfo = normalizeAccess(raw);
+      accessToken = currentToken;
       return accessInfo;
     } catch {
+      if (token() !== currentToken) return null;
+      if (accessToken !== currentToken) {
+        accessInfo = null;
+      }
       return accessInfo;
     }
   }
@@ -203,6 +215,7 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
     permissionMeta = null;
     if (clearDevice) {
       accessInfo = null;
+      accessToken = '';
       try { deviceBridge()?.clear?.(); } catch { /* ignore */ }
     }
   }
@@ -1422,7 +1435,7 @@ export function createMobileCrm({ api, apiBase, token, user, open, refresh, noti
       const bytes = new Uint8Array(await res.arrayBuffer());
       const bridge = deviceBridge();
       if (bridge?.saveTemplate) {
-        bridge.saveTemplate(encodeBase64Chunks(bytes), 'mall-orders-template.xlsx');
+        bridge.saveTemplate(encodeBase64Chunks(bytes));
         notify('已生成模板文件');
         return;
       }

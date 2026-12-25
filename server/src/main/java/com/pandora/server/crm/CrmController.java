@@ -360,9 +360,9 @@ public class CrmController {
         body.put("referenceNo", reference);
         body.put("amount", input.amount().stripTrailingZeros().toPlainString());
 
-        // A referenced transaction can also be retried from a fresh form or a legacy client.
-        String operation = reference.isEmpty() ? "crm-revenue" : "crm-revenue-reference";
-        String receiptKey = reference.isEmpty() ? key : WriteReceiptService.hash(json.valueToTree(body).toString()).substring(0, 32);
+        boolean hasWriteKey = key != null && !key.isBlank();
+        String operation = (hasWriteKey || reference.isEmpty()) ? "crm-revenue" : "crm-revenue-reference";
+        String receiptKey = hasWriteKey ? key : (reference.isEmpty() ? null : WriteReceiptService.hash(json.valueToTree(body).toString()).substring(0, 32));
         var result = receipts.execute(actor.id(), operation, receiptKey, body,
                 () -> Map.of("id", finance.save(actor, null, input), "created", true));
         String id = (String) result.get("id");

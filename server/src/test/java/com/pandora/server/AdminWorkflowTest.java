@@ -43,6 +43,8 @@ class AdminWorkflowTest {
     @Autowired ObjectMapper json;
     @Autowired JdbcTemplate jdbc;
     @Autowired com.pandora.server.repository.TagRepository tags;
+    @Autowired com.pandora.server.service.NotificationStreamRegistry streamRegistry;
+    @Autowired com.pandora.server.service.UserService userService;
     @MockBean DataSeeder seeder;
     private String admin, founder, employee, teamLead;
 
@@ -161,6 +163,60 @@ class AdminWorkflowTest {
                 .content(json.writeValueAsString(Map.of("logoutToken", logoutToken)))).andExpect(status().isNoContent());
         mvc.perform(get("/api/auth/me").header("Authorization", "Bearer " + first.path("token").asText())).andExpect(status().isUnauthorized());
         call("GET", "/api/auth/me", employee, null);
+    }
+
+    @Test
+    void sseStreamsDisconnectOnLogoutPasswordChangeResetDisableAndCapPerUser() throws Exception {
+        User u = new User();
+        u.setId("sse-user"); u.setName("SseUser"); u.setDepartment("研发部");
+        u.setRole(User.Role.EMPLOYEE); u.setPasswordHash(encoder.encode("sse-pass-123"));
+        users.saveAndFlush(u);
+        try {
+            // Cap at MAX_EMITTERS_PER_USER (5)
+            for (int i = 0; i < 6; i++) streamRegistry.subscribe(u.getId(), "cap-session");
+            assertEquals(com.pandora.server.service.NotificationStreamRegistry.MAX_EMITTERS_PER_USER,
+                    streamRegistry.activeStreamCount(u.getId()));
+            streamRegistry.disconnectUser(u.getId());
+            assertEquals(0, streamRegistry.activeStreamCount(u.getId()));
+
+            // Logout disconnects session stream and invalidates issued ticket
+            var login1 = auth.login("SseUser", "sse-pass-123");
+            String sid1 = auth.extractSessionId(login1.token());
+            streamRegistry.subscribe(u.getId(), sid1);
+            String ticket1 = json.readTree(mvc.perform(post("/api/notifications/stream-ticket")
+                            .header("Authorization", "Bearer " + login1.token()))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("ticket").asText();
+            mvc.perform(post("/api/auth/logout").contentType(MediaType.APPLICATION_JSON)
+                    .content(json.writeValueAsString(Map.of("logoutToken", login1.logoutToken()))))
+                    .andExpect(status().isNoContent());
+            assertEquals(0, streamRegistry.activeStreamCount(u.getId()));
+            mvc.perform(get("/api/notifications/stream?ticket=" + ticket1)).andExpect(status().isUnauthorized());
+
+            // Password change disconnects all user streams
+            var login2 = auth.login("SseUser", "sse-pass-123");
+            streamRegistry.subscribe(u.getId(), auth.extractSessionId(login2.token()));
+            userService.changePassword(u, "sse-pass-123", "sse-pass-456");
+            assertEquals(0, streamRegistry.activeStreamCount(u.getId()));
+
+            // Admin reset password disconnects all user streams
+            var login3 = auth.login("SseUser", "sse-pass-456");
+            streamRegistry.subscribe(u.getId(), auth.extractSessionId(login3.token()));
+            User adminUser = users.findById("admin").orElseThrow();
+            userService.resetPassword(adminUser, u.getId(), "sse-pass-789");
+            assertEquals(0, streamRegistry.activeStreamCount(u.getId()));
+
+            // Disable disconnects streams and rejects pre-issued ticket
+            var login4 = auth.login("SseUser", "sse-pass-789");
+            streamRegistry.subscribe(u.getId(), auth.extractSessionId(login4.token()));
+            String ticket4 = json.readTree(mvc.perform(post("/api/notifications/stream-ticket")
+                            .header("Authorization", "Bearer " + login4.token()))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("ticket").asText();
+            userService.disableMemberAccount(u.getId(), null);
+            assertEquals(0, streamRegistry.activeStreamCount(u.getId()));
+            mvc.perform(get("/api/notifications/stream?ticket=" + ticket4)).andExpect(status().isUnauthorized());
+        } finally {
+            streamRegistry.disconnectUser(u.getId());
+        }
     }
 
     @Test

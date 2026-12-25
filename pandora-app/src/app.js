@@ -23,7 +23,7 @@ const state = { token: localStorage.getItem('pandora.token'), user: null, route:
   taskSearch: { key: '', page: 1, items: [], total: 0, totalPages: 1, loading: false, error: '' },
   taskLookup: {},
   calendarLogs: { weeks: {}, loading: {}, errors: {} } };
-const APP_VERSION = '0.5.39';
+const APP_VERSION = '0.5.40';
 let observedToday = dateKey(), midnightTimer, deferredRender = false, deferredTodoDate = '', workspaceLoad = 0;
 let todoDateVersion = 0;
 let sessionCheck = null;
@@ -154,7 +154,8 @@ async function loadWorkspace() {
   USERS.push(...(state.db.members || []));
   if (modal.open && modal.dataset.task && !state.db.taskSearchApi && !visibleTasks(state.db, user()).some(task => task.id === modal.dataset.task)) close();
   updateDirectReviewerNote(modal.querySelector('[data-direct-reviewer]')?.closest('form'));
-  void crm.updateAccess();
+  await crm.updateAccess();
+  if (state.token !== token || load !== workspaceLoad) return;
   if (state.db.notificationStreamApi) startNotificationStream();
 }
 
@@ -548,12 +549,12 @@ async function logoutOnDevice() {
   if (token) {
     confirmed = await revokePendingSessions(1500);
   }
-  logout(true);
+  logout();
   if (token) {
     notify(confirmed ? '已退出登录' : '已退出本机，联网后将确认服务端退出');
   }
 }
-function logout(crmRevoked = false) {
+function logout() {
   stopNotificationStream();
   pushedNoticeIds.clear();
   seededNoticeIds = false;
@@ -561,7 +562,7 @@ function logout(crmRevoked = false) {
   avatarBlobCache.clear();
   avatarLoading.clear();
   clearTimeout(taskSearchTimer);
-  crm.reset(crmRevoked);
+  crm.reset(true);
   localStorage.removeItem('pandora.token');
   localStorage.removeItem(logoutKey);
   state.token = null; state.user = null; state.db = null; state.route = 'dashboard';
